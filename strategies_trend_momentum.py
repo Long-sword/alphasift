@@ -21,7 +21,7 @@ import tushare as ts
 
 # ---------------- 配置 ----------------
 TOKEN = '9f640d421f866dde9a1888ab4193f77c43659d47446d717ffa343023'
-TRADE_DATE = '20260901'
+TRADE_DATE = '20261020'
 REPORT_DIR = '/workspace/reports'
 REPORT_PATH = os.path.join(REPORT_DIR, 'trend_momentum_result.json')
 
@@ -411,7 +411,7 @@ def main():
     before = len(df)
     df = df[df['name'].notna()]
     df = df[~df['name'].astype(str).str.contains('ST', na=False)]
-    cutoff = '20250818'  # 上市满1年
+    cutoff = '20251020'  # 上市满1年
     df = df[df['list_date'].astype(str) < cutoff]
     df = df[df['amount'].astype(float) >= AMT_2YI]
     print(f"  过滤前 {before} -> 过滤后 {len(df)} 只")
