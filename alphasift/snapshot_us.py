@@ -4,15 +4,20 @@
 Pluggable adapter for AlphaSift's L1 pipeline. Fetches a configurable
 equity universe and returns the standard snapshot DataFrame schema.
 
-HK is not supported yet: there is no HK universe source or ticker
-configuration path, so ``market="hk"`` is rejected at the pipeline level
-rather than silently screening the US pool.
+Since the market registry, US runs use the Yahoo screener
+(``snapshot_yahoo``) first; this per-ticker adapter is the fallback, and the
+only path when ``ALPHASIFT_US_TICKERS`` pins an explicit list.
 """
 
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime
+import numpy as np
 import pandas as pd
+
+from alphasift.jsonutil import finite_float, safe_int
+from alphasift.normalize import safe_text
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +42,9 @@ def fetch_us_universe(source: str = "auto") -> list[str]:
         default — hardcoded top-50 US large-caps
         auto    — try sp500 → env → default
     """
-    src = source.lower()
+    if isinstance(source, bool):
+        raise ValueError(f"Unknown US universe source: {source}")
+    src = safe_text(source).lower() or "auto"
     if src == "auto":
         for s in ("sp500", "env", "default"):
             try:
@@ -52,10 +59,10 @@ def fetch_us_universe(source: str = "auto") -> list[str]:
     if src == "sp500":
         return _fetch_sp500_tickers()
     elif src == "env":
-        raw = os.getenv("ALPHASIFT_US_TICKERS", "").strip()
-        if not raw:
+        cleaned = _normalize_tickers(os.getenv("ALPHASIFT_US_TICKERS", ""))
+        if not cleaned:
             raise ValueError("ALPHASIFT_US_TICKERS not set")
-        return [t.strip() for t in raw.split(",") if t.strip()]
+        return cleaned
     elif src == "default":
         return list(_DEFAULT_US_UNIVERSE)
     else:
@@ -70,8 +77,71 @@ def _fetch_sp500_tickers() -> list[str]:
     raise RuntimeError("Could not find Symbol column in S&P 500 Wikipedia table")
 
 
+def _clean_label(value: object) -> str:
+    if isinstance(value, bool):
+        return ""
+    text = safe_text(value)
+    return "" if text.lower() in {"n/a", "-"} else text
+
+
+def _normalize_tickers(tickers: object) -> list[str]:
+    if isinstance(tickers, str):
+        raw_items = [part for part in tickers.split(",")]
+    elif isinstance(tickers, (list, tuple, set)):
+        raw_items = list(tickers)
+    else:
+        return []
+    cleaned = [_clean_label(item).upper() for item in raw_items]
+    return list(dict.fromkeys(item for item in cleaned if item))
+
+
+def _dedupe_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.columns.has_duplicates:
+        return frame.loc[:, ~frame.columns.duplicated(keep="first")].copy()
+    return frame
+
+
+def _finite_series(raw: pd.Series | pd.DataFrame) -> pd.Series:
+    """Coerce Series to finite float64, scrubbing bool/np.bool_ and +/-Inf to NaN."""
+    series = raw.iloc[:, 0] if isinstance(raw, pd.DataFrame) else raw
+    if pd.api.types.is_bool_dtype(series):
+        return pd.Series(float("nan"), index=series.index, dtype="float64")
+    cleaned = (
+        series.mask(series.map(lambda v: isinstance(v, (bool, np.bool_))))
+        if series.dtype == object
+        else series
+    )
+    return (
+        pd.to_numeric(cleaned, errors="coerce")
+        .astype("float64")
+        .replace([float("inf"), float("-inf")], float("nan"))
+    )
+
+
+def _flatten_single_ticker_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    out = frame.copy()
+    if isinstance(out.columns, pd.MultiIndex):
+        if "Ticker" in out.columns.names:
+            out.columns = out.columns.droplevel("Ticker")
+        elif out.columns.nlevels > 1:
+            out.columns = out.columns.droplevel(1)
+    return _dedupe_columns(out)
+
+
+def _extract_ticker_history(data: pd.DataFrame, ticker: str, *, single: bool) -> pd.DataFrame | None:
+    if single:
+        return _flatten_single_ticker_columns(data)
+    if not isinstance(data.columns, pd.MultiIndex):
+        return None
+    if ticker in data.columns.get_level_values(0):
+        return _dedupe_columns(data[ticker].copy())
+    if data.columns.nlevels > 1 and ticker in data.columns.get_level_values(1):
+        return _dedupe_columns(data.xs(ticker, level=1, axis=1).copy())
+    return None
+
+
 def fetch_us_snapshot(
-    tickers: list[str] | None = None,
+    tickers: list[str] | str | None = None,
     *,
     universe_source: str = "auto",
     max_workers: int = 8,
@@ -87,11 +157,15 @@ def fetch_us_snapshot(
 
     if tickers is None:
         tickers = fetch_us_universe(universe_source)
+    tickers = _normalize_tickers(tickers)
+    if not tickers:
+        raise RuntimeError("No valid US tickers provided")
+    workers = max(1, safe_int(max_workers, default=8))
 
     logger.info("Fetching US snapshot for %d tickers", len(tickers))
 
-    hist_end = pd.Timestamp.now().normalize()
-    hist_start = hist_end - pd.Timedelta(days=30)
+    hist_end = pd.Timestamp.now(tz="UTC").normalize().tz_localize(None) + pd.Timedelta(days=2)
+    hist_start = hist_end - pd.Timedelta(days=32)
     data = yf.download(
         tickers,
         start=hist_start.strftime("%Y-%m-%d"),
@@ -101,65 +175,105 @@ def fetch_us_snapshot(
         progress=False,
         threads=True,
     )
+    if data is None or getattr(data, "empty", True):
+        raise RuntimeError("yfinance returned no valid data for any ticker")
 
     rows = []
+    quote_dates: list[str] = []
 
-    def _process_ticker(ticker: str) -> dict | None:
+    def _process_ticker(ticker: str) -> tuple[dict, str] | None:
         try:
-            if len(tickers) == 1:
-                hist = data.copy()
-                if isinstance(hist.columns, pd.MultiIndex):
-                    hist.columns = hist.columns.droplevel("Ticker")
-            else:
-                if ticker not in data.columns.get_level_values(0):
-                    return None
-                hist = data[ticker].copy()
-            if hist.empty:
+            hist = _extract_ticker_history(data, ticker, single=(len(tickers) == 1))
+            if hist is None or hist.empty or "Close" not in hist.columns:
                 return None
 
-            hist = hist[hist["Close"].notna()]
+            close_vals = _finite_series(hist["Close"])
+            hist = hist[close_vals.notna() & (close_vals > 0)]
             if len(hist) < 2:
                 return None
 
+            raw_idx = hist.index[-1]
+            bar_date = ""
+            if isinstance(raw_idx, (pd.Timestamp, datetime, date)) or (
+                isinstance(raw_idx, str) and raw_idx.strip()
+            ):
+                latest_ts = pd.to_datetime(raw_idx, errors="coerce")
+                if pd.notna(latest_ts):
+                    if getattr(latest_ts, "tzinfo", None) is not None:
+                        latest_ts = latest_ts.tz_convert("America/New_York")
+                    bar_date = latest_ts.strftime("%Y-%m-%d")
+
             latest = hist.iloc[-1]
             prev = hist.iloc[-2]
-            price = float(latest["Close"])
-            prev_close = float(prev["Close"])
-            volume = float(latest["Volume"])
-            change_pct = ((price - prev_close) / prev_close * 100) if prev_close > 0 else 0.0
+            price = finite_float(latest["Close"])
+            prev_close = finite_float(prev["Close"])
+            if price is None or price <= 0:
+                return None
+            change_pct = (
+                ((price - prev_close) / prev_close * 100.0)
+                if (prev_close is not None and prev_close > 0)
+                else 0.0
+            )
 
-            vol_20d = float(hist["Volume"].tail(20).mean())
+            if "Volume" in hist.columns:
+                raw_vol = finite_float(latest["Volume"])
+                volume = raw_vol if (raw_vol is not None and raw_vol >= 0) else 0.0
+                vol_series = _finite_series(hist["Volume"]).dropna()
+                vol_series = vol_series[vol_series >= 0]
+                vol_20d = finite_float(vol_series.tail(20).mean()) or 0.0
+                vol_10d = finite_float(vol_series.tail(10).mean()) or 0.0
+            else:
+                volume = 0.0
+                vol_20d = 0.0
+                vol_10d = 0.0
             volume_ratio = (volume / vol_20d) if vol_20d > 0 else 1.0
 
-            info = yf.Ticker(ticker).fast_info
-            market_cap = getattr(info, "market_cap", None) or 0
-            shares = getattr(info, "shares", None) or 0
-            turnover_rate = (volume / shares * 100) if shares > 0 else 0.0
+            market_cap = 0.0
+            shares = 0.0
+            try:
+                info = yf.Ticker(ticker).fast_info
+                mc_val = finite_float(getattr(info, "market_cap", None))
+                if mc_val is not None and mc_val > 0:
+                    market_cap = mc_val
+                sh_val = finite_float(getattr(info, "shares", None))
+                if sh_val is not None and sh_val > 0:
+                    shares = sh_val
+            except Exception as exc:
+                logger.debug("fast_info failed for %s: %s", ticker, exc)
+            turnover_rate = (volume / shares * 100.0) if shares > 0 else 0.0
 
-            return {
-                "code": ticker,
-                "name": ticker,
-                "price": price,
-                "change_pct": round(change_pct, 2),
-                "amount": round(volume * price, 0),
-                "total_mv": market_cap,
-                "circ_mv": market_cap,
-                "pe_ratio": None,
-                "pb_ratio": None,
-                "volume_ratio": round(volume_ratio, 2),
-                "turnover_rate": round(turnover_rate, 4),
-                "industry": "",
-            }
+            return (
+                {
+                    "code": ticker,
+                    "name": ticker,
+                    "price": price,
+                    "change_pct": round(change_pct, 2),
+                    "amount": round(volume * price, 0),
+                    "avg_amount": round(vol_10d * price, 0),
+                    "avg_amount_usd": round(vol_10d * price, 0),
+                    "total_mv": market_cap,
+                    "circ_mv": market_cap,
+                    "pe_ratio": None,
+                    "pb_ratio": None,
+                    "volume_ratio": round(volume_ratio, 2),
+                    "turnover_rate": round(turnover_rate, 4),
+                    "industry": "",
+                },
+                bar_date,
+            )
         except Exception as e:
             logger.debug("Failed to process %s: %s", ticker, e)
             return None
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_process_ticker, t): t for t in tickers}
         for future in as_completed(futures):
             result = future.result()
             if result:
-                rows.append(result)
+                row, bar_date = result
+                rows.append(row)
+                if bar_date:
+                    quote_dates.append(bar_date)
 
     if not rows:
         raise RuntimeError("yfinance returned no valid data for any ticker")
@@ -167,12 +281,15 @@ def fetch_us_snapshot(
     df = pd.DataFrame(rows)
 
     numeric_cols = [
-        "price", "change_pct", "amount", "total_mv", "circ_mv",
+        "price", "change_pct", "amount", "avg_amount", "avg_amount_usd", "total_mv", "circ_mv",
         "pe_ratio", "pb_ratio", "volume_ratio", "turnover_rate",
     ]
     for col in numeric_cols:
         if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+            df[col] = pd.to_numeric(df[col], errors="coerce").replace(
+                [float("inf"), float("-inf")],
+                pd.NA,
+            )
 
     df = df.dropna(subset=["price"])
     df = df[df["price"] > 0]
@@ -180,13 +297,21 @@ def fetch_us_snapshot(
     _enrich_info_fields(df)
 
     df.attrs["snapshot_source"] = "yfinance"
+    df.attrs["market"] = "us"
+    if quote_dates:
+        df.attrs["quote_date"] = max(quote_dates)
     logger.info("US snapshot: %d rows from yfinance", len(df))
     return df
 
 
 def _enrich_info_fields(df: pd.DataFrame) -> None:
     """Best-effort enrichment of pe_ratio, pb_ratio, industry from yfinance info."""
+    if df.empty:
+        return
+
     import yfinance as yf
+
+    from alphasift.snapshot_yahoo import sanitize_yahoo_pb
 
     needs_pe = df["pe_ratio"].isna().sum() > len(df) * 0.5
     if not needs_pe:
@@ -195,15 +320,30 @@ def _enrich_info_fields(df: pd.DataFrame) -> None:
     for idx in df.index:
         ticker = df.at[idx, "code"]
         try:
-            info = yf.Ticker(ticker).info
+            info = yf.Ticker(ticker).info or {}
+            if not isinstance(info, dict):
+                continue
             if pd.isna(df.at[idx, "pe_ratio"]) or df.at[idx, "pe_ratio"] == 0:
-                df.at[idx, "pe_ratio"] = info.get("trailingPE")
+                pe_val = finite_float(info.get("trailingPE"))
+                if pe_val is not None:
+                    df.at[idx, "pe_ratio"] = pe_val
             if pd.isna(df.at[idx, "pb_ratio"]) or df.at[idx, "pb_ratio"] == 0:
-                df.at[idx, "pb_ratio"] = info.get("priceToBook")
-            if not df.at[idx, "industry"]:
-                df.at[idx, "industry"] = info.get("industry", "")
-            if not df.at[idx, "name"] or df.at[idx, "name"] == ticker:
-                df.at[idx, "name"] = info.get("shortName", ticker)
+                trading_currency = _clean_label(info.get("currency"))
+                financial_currency = _clean_label(info.get("financialCurrency")) or trading_currency
+                df.at[idx, "pb_ratio"] = sanitize_yahoo_pb(
+                    info.get("priceToBook"),
+                    trading_currency=trading_currency,
+                    financial_currency=financial_currency,
+                )
+            if not _clean_label(df.at[idx, "industry"]):
+                industry = _clean_label(info.get("industry"))
+                if industry:
+                    df.at[idx, "industry"] = industry
+            cur_name = _clean_label(df.at[idx, "name"])
+            if not cur_name or cur_name == ticker:
+                short_name = _clean_label(info.get("shortName"))
+                if short_name:
+                    df.at[idx, "name"] = short_name
         except Exception:
             pass
 
@@ -220,26 +360,38 @@ def fetch_daily_history_yfinance(
     """
     import yfinance as yf
 
-    end = pd.Timestamp.now().normalize()
-    start = end - pd.Timedelta(days=max(lookback_days * 2, 180))
+    clean_ticker = _clean_label(ticker).upper()
+    if not clean_ticker:
+        raise RuntimeError(f"Invalid US ticker: {ticker!r}")
+    days = max(1, safe_int(lookback_days, default=120))
+    # yfinance's end is exclusive: ask through tomorrow (UTC) so a session
+    # that has already closed is included. Callers drop in-progress bars.
+    end = pd.Timestamp.now(tz="UTC").normalize().tz_localize(None) + pd.Timedelta(days=2)
+    start = end - pd.Timedelta(days=max(days * 2, 180))
     hist = yf.download(
-        ticker,
+        clean_ticker,
         start=start.strftime("%Y-%m-%d"),
         end=end.strftime("%Y-%m-%d"),
         auto_adjust=True,
         progress=False,
     )
     if hist is None or hist.empty:
-        raise RuntimeError(f"yfinance daily history empty for {ticker}")
+        raise RuntimeError(f"yfinance daily history empty for {clean_ticker}")
 
-    if isinstance(hist.columns, pd.MultiIndex):
-        hist.columns = hist.columns.droplevel("Ticker")
+    hist = _flatten_single_ticker_columns(hist)
 
-    hist = hist.tail(max(lookback_days, 30)).copy()
+    hist = hist.tail(max(days, 30)).copy()
     hist = hist.rename(columns={
         "Open": "开盘", "High": "最高", "Low": "最低",
         "Close": "收盘", "Volume": "成交量",
     })
+    for col in ("开盘", "最高", "最低", "收盘", "成交量"):
+        if col in hist.columns:
+            hist[col] = _finite_series(hist[col])
+    if "收盘" in hist.columns:
+        hist = hist[hist["收盘"].notna() & (hist["收盘"] > 0)].copy()
+        if hist.empty:
+            raise RuntimeError(f"yfinance daily history has no positive finite closes for {clean_ticker}")
     hist.index.name = "日期"
     hist = hist.reset_index()
     return hist

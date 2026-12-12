@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+from alphasift.jsonutil import finite_float, safe_int
 from alphasift.models import Pick
+from alphasift.normalize import safe_bool, safe_text
 
 _DEFAULT_RISK_PROFILE = {
     "chase_change_pct": 8.0,
@@ -45,6 +47,11 @@ _DEFAULT_PORTFOLIO_BUCKETS = {
 }
 
 
+def _finite_or_default(value: object, default: float) -> float:
+    num = finite_float(value)
+    return default if num is None else num
+
+
 def apply_risk_overlay(
     picks: list[Pick],
     *,
@@ -56,29 +63,36 @@ def apply_risk_overlay(
     if not picks:
         return picks, []
 
-    max_penalty = max(float(max_penalty), 0.0)
+    max_penalty = max(_finite_or_default(max_penalty, 12.0), 0.0)
     degradation: list[str] = []
     kept: list[Pick] = []
     risk_profile = _risk_profile(profile)
 
+    eff_veto = safe_bool(veto_high_risk) is True
     for pick in picks:
         points, flags = assess_pick_risk(pick, profile=risk_profile)
         penalty = min(points, max_penalty)
         pick.risk_penalty = round(penalty, 4)
         pick.risk_score = round(0.0 if max_penalty == 0 else min(points / max_penalty * 100, 100), 4)
         pick.risk_level = _risk_level(points, max_penalty)
-        pick.risk_flags = _unique([*pick.risk_flags, *flags])
-        pick.final_score = round(float(pick.final_score) - penalty, 4)
-        pick.excluded_by_risk = veto_high_risk and pick.risk_level == "high"
+        pick.risk_flags = _unique([*_clean_string_items(pick.risk_flags), *flags])
+        base_score = _finite_or_default(pick.final_score, 0.0)
+        pick.final_score = round(base_score - penalty, 4)
+        pick.excluded_by_risk = eff_veto and pick.risk_level == "high"
         if pick.excluded_by_risk:
             degradation.append(f"Risk veto excluded {pick.code}: {', '.join(pick.risk_flags)}")
             continue
         kept.append(pick)
 
-    kept.sort(key=lambda item: item.final_score, reverse=True)
+    kept.sort(key=lambda item: _finite_or_default(item.final_score, 0.0), reverse=True)
     for i, pick in enumerate(kept, start=1):
         pick.rank = i
     return kept, degradation
+
+
+PORTFOLIO_DIVERSITY_SKIPPED_NOTE = (
+    "Portfolio diversity skipped: no candidate has an industry or LLM sector label"
+)
 
 
 def apply_portfolio_overlay(
@@ -88,27 +102,44 @@ def apply_portfolio_overlay(
     concentration_penalty: float = 4.0,
     profile: dict[str, object] | None = None,
 ) -> tuple[list[Pick], list[str]]:
-    """Penalize repeated LLM sectors so Top N is not only one crowded trade."""
+    """Penalize repeated sectors so Top N is not only one crowded trade.
+
+    ``portfolio_profile.mode`` selects how strict this is:
+
+    - ``soft`` (default): bounded score penalties; a large score gap can still
+      leave several picks from one bucket at the top.
+    - ``hard_cap``: after penalties, picks beyond ``max_same_bucket`` per bucket
+      move behind every within-cap pick, so they only reach Top N when there
+      are not enough alternatives. Unlabelled picks are not capped.
+    """
     if not picks:
         return picks, []
 
-    portfolio_profile = profile or {}
-    max_same_sector = max(int(portfolio_profile.get("max_same_bucket", max_same_sector)), 1)
-    penalty_step = max(float(portfolio_profile.get("concentration_penalty", concentration_penalty)), 0.0)
-    if penalty_step == 0:
+    portfolio_profile = profile if isinstance(profile, dict) else {}
+    default_bucket = max(safe_int(max_same_sector, default=1), 1)
+    max_same_sector = max(
+        safe_int(portfolio_profile.get("max_same_bucket"), default=default_bucket),
+        1,
+    )
+    default_step = max(_finite_or_default(concentration_penalty, 4.0), 0.0)
+    penalty_step = max(
+        _finite_or_default(portfolio_profile.get("concentration_penalty"), default_step),
+        0.0,
+    )
+    hard_cap = str(portfolio_profile.get("mode", "soft")).strip().lower() == "hard_cap"
+    if penalty_step == 0 and not hard_cap:
         return picks, []
 
-    ordered = sorted(picks, key=lambda item: item.final_score, reverse=True)
+    ordered = sorted(picks, key=lambda item: _finite_or_default(item.final_score, 0.0), reverse=True)
     if not any(_canonical_sector(_pick_sector(pick)) for pick in ordered):
-        return ordered, []
+        return ordered, [PORTFOLIO_DIVERSITY_SKIPPED_NOTE]
 
     bucket_counts: dict[str, int] = {}
     bucket_penalties: dict[str, list[tuple[str, str, float]]] = {}
     for pick in ordered:
-        sector = _canonical_sector(_pick_sector(pick))
+        sector, bucket = _pick_bucket(pick, buckets=portfolio_profile.get("buckets"))
         if not sector:
             continue
-        bucket = _portfolio_bucket(sector, pick.llm_theme, buckets=portfolio_profile.get("buckets"))
         bucket_counts[bucket] = bucket_counts.get(bucket, 0) + 1
         excess = bucket_counts[bucket] - max_same_sector
         if excess <= 0:
@@ -116,15 +147,15 @@ def apply_portfolio_overlay(
 
         penalty = min(penalty_step * excess, penalty_step * 3)
         flag = f"portfolio_sector_concentration:{bucket}"
-        pick.portfolio_penalty = round(float(pick.portfolio_penalty) + penalty, 4)
-        pick.portfolio_flags = _unique([*pick.portfolio_flags, flag])
-        pick.risk_flags = _unique([*pick.risk_flags, flag])
-        pick.final_score = round(float(pick.final_score) - penalty, 4)
+        cur_penalty = _finite_or_default(pick.portfolio_penalty, 0.0)
+        cur_score = _finite_or_default(pick.final_score, 0.0)
+        pick.portfolio_penalty = round(cur_penalty + penalty, 4)
+        pick.portfolio_flags = _unique([*_clean_string_items(pick.portfolio_flags), flag])
+        pick.risk_flags = _unique([*_clean_string_items(pick.risk_flags), flag])
+        pick.final_score = round(cur_score - penalty, 4)
         bucket_penalties.setdefault(bucket, []).append((pick.code, sector, penalty))
 
-    ordered.sort(key=lambda item: item.final_score, reverse=True)
-    for i, pick in enumerate(ordered, start=1):
-        pick.rank = i
+    ordered.sort(key=lambda item: _finite_or_default(item.final_score, 0.0), reverse=True)
     notes = [
         (
             f"Portfolio concentration bucket={bucket}: "
@@ -133,7 +164,46 @@ def apply_portfolio_overlay(
         )
         for bucket, items in bucket_penalties.items()
     ]
+    if hard_cap:
+        ordered, cap_notes = _apply_bucket_hard_cap(
+            ordered,
+            max_same_bucket=max_same_sector,
+            buckets=portfolio_profile.get("buckets"),
+        )
+        notes.extend(cap_notes)
+    for i, pick in enumerate(ordered, start=1):
+        pick.rank = i
     return ordered, notes
+
+
+def _apply_bucket_hard_cap(
+    ordered: list[Pick],
+    *,
+    max_same_bucket: int,
+    buckets: object = None,
+) -> tuple[list[Pick], list[str]]:
+    within: list[Pick] = []
+    overflow: list[Pick] = []
+    counts: dict[str, int] = {}
+    deferred: dict[str, list[str]] = {}
+    for pick in ordered:
+        sector, bucket = _pick_bucket(pick, buckets=buckets)
+        if not sector:
+            within.append(pick)
+            continue
+        counts[bucket] = counts.get(bucket, 0) + 1
+        if counts[bucket] <= max_same_bucket:
+            within.append(pick)
+            continue
+        flag = f"portfolio_sector_cap:{bucket}"
+        pick.portfolio_flags = _unique([*_clean_string_items(pick.portfolio_flags), flag])
+        overflow.append(pick)
+        deferred.setdefault(bucket, []).append(pick.code)
+    notes = [
+        f"Portfolio hard cap bucket={bucket}: max={max_same_bucket}, deferred={','.join(codes)}"
+        for bucket, codes in deferred.items()
+    ]
+    return within + overflow, notes
 
 
 def assess_pick_risk(
@@ -146,35 +216,43 @@ def assess_pick_risk(
     points = 0.0
     flags: list[str] = []
 
-    if pick.change_pct >= profile["chase_change_pct"]:
-        points += profile["chase_points"]
-        flags.append("single_day_chase_risk")
-    elif pick.change_pct <= profile["breakdown_change_pct"]:
-        points += profile["breakdown_points"]
-        flags.append("single_day_breakdown_risk")
+    change_pct = finite_float(pick.change_pct)
+    if change_pct is not None:
+        if change_pct >= profile["chase_change_pct"]:
+            points += profile["chase_points"]
+            flags.append("single_day_chase_risk")
+        elif change_pct <= profile["breakdown_change_pct"]:
+            points += profile["breakdown_points"]
+            flags.append("single_day_breakdown_risk")
 
-    if pick.volume_ratio is not None and pick.volume_ratio >= profile["abnormal_volume_ratio"]:
+    volume_ratio = finite_float(pick.volume_ratio)
+    if volume_ratio is not None and volume_ratio >= profile["abnormal_volume_ratio"]:
         points += profile["abnormal_volume_ratio_points"]
         flags.append("abnormal_volume_ratio")
-    if pick.turnover_rate is not None and pick.turnover_rate >= profile["high_turnover_rate"]:
+    turnover_rate = finite_float(pick.turnover_rate)
+    if turnover_rate is not None and turnover_rate >= profile["high_turnover_rate"]:
         points += profile["high_turnover_points"]
         flags.append("high_turnover")
-    if pick.pe_ratio is not None and pick.pe_ratio <= 0:
+    pe_ratio = finite_float(pick.pe_ratio)
+    if pe_ratio is not None and pe_ratio <= 0:
         points += profile["invalid_pe_points"]
         flags.append("negative_or_invalid_pe")
-    if pick.pb_ratio is not None and pick.pb_ratio >= profile["high_pb"]:
+    pb_ratio = finite_float(pick.pb_ratio)
+    if pb_ratio is not None and pb_ratio >= profile["high_pb"]:
         points += profile["high_pb_points"]
         flags.append("high_pb")
-    if pick.signal_score is not None and pick.signal_score < profile["weak_signal_score"]:
+    signal_score = finite_float(pick.signal_score)
+    if signal_score is not None and signal_score < profile["weak_signal_score"]:
         points += profile["weak_signal_points"]
         flags.append("weak_daily_signal")
-    if pick.macd_status == "bearish":
+    if safe_text(pick.macd_status).lower() == "bearish":
         points += profile["macd_bearish_points"]
         flags.append("macd_bearish")
-    if pick.rsi_status == "overbought":
+    if safe_text(pick.rsi_status).lower() == "overbought":
         points += profile["rsi_overbought_points"]
         flags.append("rsi_overbought")
-    if pick.llm_confidence is not None and pick.llm_confidence < profile["low_llm_confidence"]:
+    llm_confidence = finite_float(pick.llm_confidence)
+    if llm_confidence is not None and llm_confidence < profile["low_llm_confidence"]:
         points += profile["low_llm_confidence_points"]
         flags.append("low_llm_confidence")
 
@@ -182,17 +260,18 @@ def assess_pick_risk(
     points += daily_points
     flags.extend(daily_flags)
 
-    llm_risks = [risk for risk in pick.llm_risks if risk]
+    llm_risks = _clean_string_items(pick.llm_risks)
     if llm_risks:
         points += min(len(llm_risks) * profile["llm_risk_points"], profile["llm_risk_points_cap"])
         flags.extend(llm_risks)
 
-    if pick.deep_analysis_risk_flags:
+    deep_risks = _clean_string_items(pick.deep_analysis_risk_flags)
+    if deep_risks:
         points += min(
-            len(pick.deep_analysis_risk_flags) * profile["deep_risk_points"],
+            len(deep_risks) * profile["deep_risk_points"],
             profile["deep_risk_points_cap"],
         )
-        flags.extend(pick.deep_analysis_risk_flags)
+        flags.extend(deep_risks)
 
     return points, _unique(flags)
 
@@ -202,7 +281,8 @@ def _assess_daily_data_risk(pick: Pick, profile: dict[str, float]) -> tuple[floa
     points = 0.0
     flags: list[str] = []
 
-    if pick.daily_quality_score is not None and pick.daily_quality_score < profile["low_daily_quality_score"]:
+    daily_quality_score = finite_float(pick.daily_quality_score)
+    if daily_quality_score is not None and daily_quality_score < profile["low_daily_quality_score"]:
         points += profile["low_daily_quality_points"]
         flags.append("low_daily_quality")
 
@@ -225,14 +305,18 @@ def _assess_daily_data_risk(pick: Pick, profile: dict[str, float]) -> tuple[floa
     return points, flags
 
 
-def _daily_quality_flag_set(value: str) -> set[str]:
-    text = str(value or "").strip()
-    if not text or text.lower() in {"nan", "none", "<na>"}:
+def _daily_quality_flag_set(value: object) -> set[str]:
+    if isinstance(value, (list, tuple, set)):
+        items = _clean_string_items(value)
+        text = ";".join(items)
+    else:
+        text = _clean_text(value)
+    if not text:
         return set()
     normalized = text
     for separator in (",", "，", "|", " "):
         normalized = normalized.replace(separator, ";")
-    return {item.strip() for item in normalized.split(";") if item.strip()}
+    return {cleaned for item in normalized.split(";") if (cleaned := _clean_text(item))}
 
 
 def _risk_level(points: float, max_penalty: float) -> str:
@@ -245,8 +329,83 @@ def _risk_level(points: float, max_penalty: float) -> str:
     return "low"
 
 
-def _canonical_sector(label: str) -> str:
-    cleaned = str(label or "").strip()[:40]
+def summarize_portfolio_exposure(
+    selected_picks: list[Pick],
+    *,
+    candidate_pool: list[Pick] | None = None,
+    max_same_bucket: int = 1,
+    buckets: object = None,
+    replacement_limit: int = 5,
+) -> tuple[dict[str, dict[str, object]], list[str], list[dict[str, object]]]:
+    """Compute portfolio bucket concentration and non-overcrowded replacement candidates."""
+    total = len(selected_picks)
+    if total == 0:
+        return {}, [], []
+
+    limit = max(1, safe_int(max_same_bucket, default=1))
+    bucket_picks: dict[str, list[Pick]] = {}
+    selected_codes = {safe_text(p.code) or str(p.code) for p in selected_picks}
+    for pick in selected_picks:
+        _, bucket = _pick_bucket(pick, buckets=buckets)
+        bucket_picks.setdefault(bucket, []).append(pick)
+
+    exposure: dict[str, dict[str, object]] = {}
+    overconcentrated: list[str] = []
+    for bucket, group in sorted(bucket_picks.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        cnt = len(group)
+        is_over = bucket != "unclassified" and cnt > limit
+        exposure[bucket] = {
+            "count": cnt,
+            "share_pct": round(cnt / total * 100.0, 2),
+            "codes": [p.code for p in group],
+            "overconcentrated": is_over,
+        }
+        if is_over:
+            overconcentrated.append(bucket)
+
+    limit_count = max(0, safe_int(replacement_limit, default=5))
+    replacements: list[dict[str, object]] = []
+    if limit_count > 0:
+        seen_codes = set(selected_codes)
+        active_buckets = set(bucket_picks.keys()) - {"unclassified"}
+        ordered_pool = sorted(
+            candidate_pool or [],
+            key=lambda p: (
+                0 if _pick_bucket(p, buckets=buckets)[1] not in active_buckets else 1,
+                -_finite_or_default(p.final_score, 0.0),
+                safe_text(p.code) or str(p.code),
+            ),
+        )
+        for cand in ordered_pool:
+            cand_code = safe_text(cand.code) or str(cand.code)
+            if cand_code in seen_codes:
+                continue
+            seen_codes.add(cand_code)
+            c_sector, c_bucket = _pick_bucket(cand, buckets=buckets)
+            if c_bucket in overconcentrated or (
+                c_bucket != "unclassified" and len(bucket_picks.get(c_bucket, [])) >= limit
+            ):
+                continue
+            replacements.append({
+                "code": cand.code,
+                "name": cand.name,
+                "bucket": c_bucket,
+                "sector": c_sector,
+                "final_score": round(_finite_or_default(cand.final_score, 0.0), 4),
+            })
+            if len(replacements) >= limit_count:
+                break
+
+    return exposure, overconcentrated, replacements
+
+
+def _clean_text(value: object, *, max_len: int | None = None) -> str:
+    text = safe_text(value, max_len=max_len)
+    return "" if text.lower() in {"n/a", "-"} else text
+
+
+def _canonical_sector(label: object) -> str:
+    cleaned = _clean_text(label, max_len=40)
     if not cleaned:
         return ""
     aliases = {
@@ -267,24 +426,36 @@ def _canonical_sector(label: str) -> str:
 
 
 def _pick_sector(pick: Pick) -> str:
-    return pick.llm_sector or pick.industry
+    return _clean_text(pick.llm_sector, max_len=40) or _clean_text(pick.industry, max_len=40)
+
+
+def _pick_bucket(pick: Pick, *, buckets: object = None) -> tuple[str, str]:
+    sector = _canonical_sector(_pick_sector(pick))
+    if not sector:
+        return "", "unclassified"
+    return sector, _portfolio_bucket(sector, pick.llm_theme, buckets=buckets)
 
 
 def _risk_profile(profile: dict[str, object] | None) -> dict[str, float]:
     result = dict(_DEFAULT_RISK_PROFILE)
-    for key, value in (profile or {}).items():
+    if not isinstance(profile, dict):
+        return result
+    for key, value in profile.items():
         if key in result:
-            result[key] = float(value)
+            num = finite_float(value)
+            if num is not None:
+                result[key] = num
     return result
 
 
 def _portfolio_bucket(
     sector: str,
-    theme: str = "",
+    theme: object = "",
     *,
     buckets: object = None,
 ) -> str:
-    text = f"{sector} {theme or ''}"
+    clean_theme = _clean_text(theme, max_len=80)
+    text = f"{sector} {clean_theme}".strip()
     bucket_map = _portfolio_buckets(buckets)
     for bucket, needles in bucket_map.items():
         if any(needle in text for needle in needles):
@@ -297,14 +468,12 @@ def _portfolio_buckets(custom_buckets: object = None) -> dict[str, tuple[str, ..
     if not isinstance(custom_buckets, dict):
         return bucket_map
     for bucket, needles in custom_buckets.items():
-        if isinstance(needles, str):
-            items = [needles]
-        elif isinstance(needles, list):
-            items = [str(item) for item in needles]
-        else:
+        bucket_name = _clean_text(bucket, max_len=40)
+        if not bucket_name:
             continue
+        items = _clean_string_items(needles)
         if items:
-            bucket_map[str(bucket)] = tuple(items)
+            bucket_map[bucket_name] = tuple(items)
     return bucket_map
 
 
@@ -318,12 +487,22 @@ def _format_penalty_codes(items: list[tuple[str, str, float]], limit: int = 5) -
     return ",".join(shown)
 
 
-def _unique(items: list[str]) -> list[str]:
-    seen = set()
-    result = []
-    for item in items:
-        key = str(item).strip()
-        if key and key not in seen:
+def _clean_string_items(value: object) -> list[str]:
+    if value is None or isinstance(value, (bool, dict)):
+        return []
+    if isinstance(value, str):
+        text = _clean_text(value)
+        return [text] if text else []
+    if isinstance(value, (list, tuple, set)):
+        return [text for item in value if (text := _clean_text(item))]
+    return []
+
+
+def _unique(items: object) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for key in _clean_string_items(items):
+        if key not in seen:
             seen.add(key)
             result.append(key)
     return result

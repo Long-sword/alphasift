@@ -3,12 +3,26 @@
 
 from __future__ import annotations
 
+import math
 import os
-from queue import Queue
+from queue import Empty, Queue
 import threading
 from typing import Any, Callable, TypeVar
 
 T = TypeVar("T")
+
+_DISABLE_TIMEOUT_TOKENS = {"0", "false", "off", "none", "disabled"}
+
+
+def _is_bool_like(value: object) -> bool:
+    return isinstance(value, bool) or type(value).__name__ in {"bool", "bool_"}
+
+
+def _coerce_default_timeout(default: float) -> float | None:
+    if _is_bool_like(default):
+        raise ValueError("default timeout must be numeric, got bool")
+    val = float(default)
+    return val if math.isfinite(val) and val > 0 else None
 
 
 class SourceCallTimeout(TimeoutError):
@@ -22,15 +36,23 @@ def parse_source_timeout_seconds(
     fallback_env: str = "ALPHASIFT_SOURCE_CALL_TIMEOUT_SEC",
 ) -> float | None:
     """Return a positive timeout, or ``None`` when timeout guarding is disabled."""
+    eff_default = _coerce_default_timeout(default)
     raw = os.getenv(specific_env)
-    if raw is None:
+    if raw is None or not raw.strip():
         raw = os.getenv(fallback_env)
     if raw is None:
-        return float(default)
+        return eff_default
     cleaned = raw.strip().lower()
-    if cleaned in {"", "0", "false", "off", "none", "disabled"}:
+    if not cleaned:
+        return eff_default
+    if cleaned in _DISABLE_TIMEOUT_TOKENS:
         return None
-    timeout = float(cleaned)
+    try:
+        timeout = float(cleaned)
+    except ValueError:
+        return eff_default
+    if not math.isfinite(timeout):
+        return eff_default
     return timeout if timeout > 0 else None
 
 
@@ -49,6 +71,11 @@ def call_with_timeout(
     """
     if timeout_sec is None:
         return func(*args, **kwargs)
+    if _is_bool_like(timeout_sec):
+        raise ValueError("timeout_sec must be a positive number or None, got bool")
+    timeout = float(timeout_sec)
+    if not math.isfinite(timeout) or timeout <= 0:
+        return func(*args, **kwargs)
 
     result_queue: Queue[tuple[bool, object]] = Queue(maxsize=1)
 
@@ -60,11 +87,14 @@ def call_with_timeout(
 
     worker = threading.Thread(target=run, name=f"alphasift-source:{label}", daemon=True)
     worker.start()
-    worker.join(float(timeout_sec))
+    worker.join(timeout)
     if worker.is_alive():
-        raise SourceCallTimeout(f"{label} timed out after {float(timeout_sec):g}s")
+        raise SourceCallTimeout(f"{label} timed out after {timeout:g}s")
 
-    ok, payload = result_queue.get_nowait()
+    try:
+        ok, payload = result_queue.get_nowait()
+    except Empty as exc:
+        raise RuntimeError(f"{label} exited without returning a result") from exc
     if ok:
         return payload  # type: ignore[return-value]
     raise payload

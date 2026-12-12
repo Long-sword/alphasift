@@ -136,3 +136,73 @@ def test_build_data_source_history_supports_strategy_filter(tmp_path):
     assert payload["snapshot_sources"][0]["snapshot_source"] == "sina"
     assert payload["snapshot_sources"][0]["stability_status"] == "ok"
     assert payload["snapshot_sources"][0]["next_actions"] == []
+
+
+def test_build_data_source_history_handles_corrupt_numeric_metadata(tmp_path):
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir(parents=True)
+    (runs_dir / "bad_counts.json").write_text(
+        '{"run_id": "bad_counts", "strategy": "dual_low", "snapshot_source": "sina", '
+        '"created_at": "2026-04-04T09:30:00", "picks": "3.0", '
+        '"source_error_count": null, "degradation_count": true, "daily_enrich_count": "NaN"}',
+        encoding="utf-8",
+    )
+
+    payload = build_data_source_history(data_dir=tmp_path, limit=10)
+    assert payload["run_count"] == 1
+    src = payload["snapshot_sources"][0]
+    assert src["total_picks"] == 3
+    assert src["average_picks"] == 3.0
+    assert src["source_error_count"] == 0
+    assert src["degradation_count"] == 0
+    assert src["daily_enrich_count"] == 0
+    assert src["stability_status"] == "ok"
+
+
+def test_build_data_source_history_scrubs_nonfinite_and_bool_limit(tmp_path):
+    for bad_limit in (True, float("nan"), float("inf"), -4):
+        payload = build_data_source_history(data_dir=tmp_path, limit=bad_limit)  # type: ignore[arg-type]
+        assert payload["limit"] == 0
+        assert payload["run_count"] == 0
+
+
+def test_build_data_source_history_scrubs_na_lists_false_string_flags_and_negative_counts(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        "alphasift.source_history.list_saved_runs",
+        lambda **_kwargs: [
+            42,
+            {
+                "run_id": None,
+                "strategy": "nan",
+                "created_at": float("nan"),
+                "snapshot_source": float("nan"),
+                "picks": -4,
+                "source_error_count": 1,
+                "source_errors": [None, "timeout"],
+                "degradation_count": -3,
+                "degradation": "none, stale_cache",
+                "daily_enriched": "false",
+                "daily_enrich_count": -1,
+            },
+        ],
+    )
+
+    payload = build_data_source_history(data_dir=tmp_path, limit=10, strategy="null")
+
+    assert payload["strategy_filter"] == ""
+    assert payload["run_count"] == 1
+    src = payload["snapshot_sources"][0]
+    assert src["snapshot_source"] == "unknown"
+    assert src["strategies"] == []
+    assert src["strategy_count"] == 0
+    assert src["latest_created_at"] == ""
+    assert src["total_picks"] == 0
+    assert src["average_picks"] == 0.0
+    assert src["source_error_samples"] == ["timeout"]
+    assert src["degradation_count"] == 0
+    assert src["degradation_samples"] == ["stale_cache"]
+    assert src["daily_enriched_runs"] == 0
+    assert src["daily_enrich_count"] == 0

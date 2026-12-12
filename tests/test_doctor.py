@@ -15,6 +15,20 @@ from alphasift.snapshot import (
 )
 
 
+def test_doctor_reports_unsupported_channel_protocol(monkeypatch, capsys):
+    monkeypatch.setenv("LLM_CHANNELS", "primary")
+    monkeypatch.setenv("LLM_PRIMARY_PROTOCOL", "anthropic")
+    monkeypatch.setattr(sys, "argv", ["alphasift", "doctor", "data-sources", "--no-live", "--json"])
+
+    main()
+
+    payload = json.loads(capsys.readouterr().out)
+    assert any(
+        "Unsupported LLM channel protocol" in note and "LLM_<NAME>_PROTOCOL=openai" in note
+        for note in payload["recommendations"]
+    )
+
+
 def test_snapshot_source_health_snapshot_reports_disabled_failures(monkeypatch):
     _SOURCE_HEALTH.clear()
     monkeypatch.setattr("alphasift.snapshot.time.monotonic", lambda: 100.0)
@@ -493,3 +507,152 @@ def test_cli_doctor_data_sources_rejects_strategy_with_all_strategies(monkeypatc
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert "--strategy and --all-strategies cannot be combined" in err
+
+
+def _doctor_fakes(monkeypatch, seen):
+    def fake_snapshot(sources, **kwargs):
+        seen["snapshot"] = (list(sources), kwargs["market"])
+        df = pd.DataFrame([{"code": "0700.HK", "name": "Tencent", "price": 400.0}])
+        df.attrs.update(snapshot_source="yahoo_screener", fallback_used=False, stale=False, source_errors=[])
+        return df
+
+    def fake_daily(code, **kwargs):
+        seen["daily"] = (code, kwargs["source"])
+        df = pd.DataFrame([{"date": "2026-01-01", "close": 10.0}])
+        df.attrs["daily_source"] = kwargs["source"]
+        return df
+
+    monkeypatch.setattr("alphasift.doctor.fetch_snapshot_with_fallback", fake_snapshot)
+    monkeypatch.setattr("alphasift.doctor.fetch_daily_history", fake_daily)
+
+
+def test_doctor_checks_non_cn_market_through_yahoo(monkeypatch, tmp_path):
+    seen = {}
+    _doctor_fakes(monkeypatch, seen)
+    config = Config(daily_source="auto", fallback_snapshot_path=tmp_path / "s.json")
+
+    payload = doctor_data_sources(config, market="HK").to_dict()
+
+    assert seen["snapshot"] == (["yahoo_screener"], "hk")
+    assert seen["daily"] == ("0700.HK", "yfinance")
+    assert payload["config"]["market"] == "hk"
+    assert payload["status"] == "ok"
+
+
+def test_doctor_infers_market_from_non_cn_strategy(monkeypatch, tmp_path):
+    seen = {}
+    _doctor_fakes(monkeypatch, seen)
+    config = Config(daily_source="auto", fallback_snapshot_path=tmp_path / "s.json")
+
+    payload = doctor_data_sources(config, strategy_name="global_value").to_dict()
+
+    assert seen["snapshot"] == (["yahoo_screener", "yfinance_tickers"], "us")
+    assert seen["daily"] == ("AAPL", "yfinance")
+    assert payload["config"]["market"] == "us"
+
+    with pytest.raises(ValueError, match="does not support market 'cn'"):
+        doctor_data_sources(config, strategy_name="global_value", market="cn")
+
+
+def test_doctor_all_strategies_only_counts_strategies_for_the_checked_market(tmp_path):
+    config = Config(strategies_dir=Path("strategies"), data_dir=tmp_path)
+
+    cn = doctor_data_sources(config, all_strategies=True, run_live=False).to_dict()
+    hk = doctor_data_sources(config, all_strategies=True, run_live=False, market="hk").to_dict()
+
+    cn_names = {item["strategy"] for item in cn["strategy_coverage"]}
+    hk_names = {item["strategy"] for item in hk["strategy_coverage"]}
+    # CN sources cannot carry global_value's USD liquidity column.
+    assert "global_value" not in cn_names and "dual_low" in cn_names
+    assert "avg_amount_usd" not in cn["snapshot"]["required_fields"]
+    assert hk_names == {"global_value"}
+    assert "avg_amount_usd" in hk["snapshot"]["required_fields"]
+    assert hk["strategy_requirements"]["market"] == "hk"
+
+
+def test_doctor_health_summary_and_ratio_scrub_nonfinite_and_bool():
+    import json
+    from alphasift.doctor import SourceCheckResult, _ratio, _source_family_health_summary
+
+    assert _ratio(True, 10) == 0.0  # type: ignore[arg-type]
+    assert _ratio(1, True) == 0.0  # type: ignore[arg-type]
+    assert _ratio(float("nan"), 10) == 0.0  # type: ignore[arg-type]
+    assert _ratio(2, float("inf")) == 0.0  # type: ignore[arg-type]
+    assert _ratio(1, 4) == 0.25
+
+    result = SourceCheckResult(
+        status="degraded",
+        sources=["src_nan", "src_bool", "src_neg", "src_ok"],
+        health={
+            "src_nan": {
+                "successes": float("nan"),
+                "failures": float("inf"),
+                "total_failures": "bad",
+                "cooldown_remaining_seconds": float("nan"),
+                "last_error": "timeout",
+            },
+            "src_bool": {
+                "successes": True,
+                "failures": False,
+                "total_failures": None,
+                "cooldown_remaining_seconds": True,
+                "last_error": "err_bool",
+            },
+            "src_neg": {
+                "successes": 3,
+                "failures": -2.0,
+                "total_failures": -5.0,
+                "cooldown_remaining_seconds": -1.0,
+            },
+            "src_ok": {
+                "successes": 5,
+                "failures": 0,
+                "total_failures": 0,
+            },
+        },
+    )
+    summary = _source_family_health_summary(result)
+    assert summary["healthy_sources"] == ["src_neg", "src_ok"]
+    assert summary["never_seen_sources"] == ["src_nan", "src_bool"]
+    assert summary["last_errors"] == [
+        {
+            "source": "src_nan",
+            "error": "timeout",
+            "failures": 0.0,
+            "total_failures": 0.0,
+            "disabled": False,
+            "cooldown_remaining_seconds": 0.0,
+        },
+        {
+            "source": "src_bool",
+            "error": "err_bool",
+            "failures": 0.0,
+            "total_failures": 0.0,
+            "disabled": False,
+            "cooldown_remaining_seconds": 0.0,
+        },
+    ]
+    json.dumps(summary, allow_nan=False)
+
+
+def test_doctor_validates_radar_trade_date_scalar_sources_and_blank_codes(tmp_path):
+    from alphasift.doctor import doctor_radar_readiness
+
+    cfg = Config(strategies_dir=Path("strategies"), data_dir=tmp_path, snapshot_source_priority=["sina"])
+    res = doctor_data_sources(
+        cfg,
+        snapshot_sources="sina, tencent, sina",  # type: ignore[arg-type]
+        daily_code="   ",
+        run_live="false",  # type: ignore[arg-type]
+    )
+    assert res.snapshot.sources == ["sina", "tencent"]
+    assert res.snapshot.status == "skipped"
+    assert res.config["daily_code"] == "000001"
+    assert res.config["live_checks"] is False
+
+    # Blank trade_date falls back to expected_trade_date; malformed trade_date raises ValueError
+    radar_blank = doctor_radar_readiness(cfg, trade_date="   ")
+    assert len(radar_blank["pack"]["expected_trade_date"]) == 10
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        doctor_radar_readiness(cfg, trade_date="2026/11/29")
+

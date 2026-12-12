@@ -1,13 +1,17 @@
 # -*- coding: utf-8 -*-
 """Strategy YAML loader."""
 
+import copy
 import hashlib
 import logging
+import math
 from dataclasses import asdict, fields
 from pathlib import Path
+from typing import Any
 
 import yaml
 
+from alphasift.jsonutil import finite_float, safe_int
 from alphasift.models import (
     HardFilterConfig,
     ScreeningConfig,
@@ -15,8 +19,20 @@ from alphasift.models import (
     StrategyInfo,
     StrategyStyle,
 )
+from alphasift.normalize import safe_text
 
 logger = logging.getLogger(__name__)
+
+
+def _clean_factor_weights(weights: object) -> dict[str, float]:
+    if not isinstance(weights, dict):
+        return {}
+    cleaned: dict[str, float] = {}
+    for key, value in weights.items():
+        num = finite_float(value)
+        if num is not None:
+            cleaned[str(key)] = num
+    return cleaned
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _BUNDLED_STRATEGIES_DIR = Path(__file__).resolve().parent / "strategies"
 _TOP_LEVEL_KEYS = {
@@ -108,6 +124,7 @@ _SCORING_PROFILE_KEYS = {
     "theme_heat_cooling_score_penalty_cap",
     "theme_heat_overheat_score",
     "theme_heat_overheat_penalty_slope",
+    "factor_rank_blend",
 }
 _RISK_PROFILE_KEYS = {
     "chase_change_pct",
@@ -138,7 +155,8 @@ _RISK_PROFILE_KEYS = {
     "fallback_daily_errors_points",
     "fetch_failed_daily_points",
 }
-_PORTFOLIO_PROFILE_KEYS = {"max_same_bucket", "concentration_penalty", "buckets"}
+_PORTFOLIO_PROFILE_KEYS = {"mode", "max_same_bucket", "concentration_penalty", "buckets"}
+_PORTFOLIO_MODES = {"soft", "hard_cap"}
 _SCORECARD_PROFILE_KEYS = {
     "value_quality_value_min",
     "value_quality_stability_min",
@@ -201,44 +219,44 @@ def load_strategy(filepath: Path) -> Strategy:
     _raise_unknown_keys(screening_data, _SCREENING_KEYS, f"screening section of {filepath.name}")
 
     hf_data = screening_data.get("hard_filters", {})
+    if hf_data is None:
+        hf_data = {}
     if not isinstance(hf_data, dict):
         raise ValueError(f"Invalid hard_filters section in strategy file: {filepath}")
     _raise_unknown_keys(hf_data, _HARD_FILTER_KEYS, f"hard_filters section of {filepath.name}")
 
     hard_filters = HardFilterConfig(**hf_data)
+    market_scope = [m.lower() for m in _string_list(screening_data.get("market_scope"))] or ["cn"]
 
     screening = ScreeningConfig(
         enabled=screening_data.get("enabled", False),
-        market_scope=screening_data.get("market_scope", ["cn"]),
+        market_scope=market_scope,
         hard_filters=hard_filters,
-        tech_weight=screening_data.get("tech_weight", 0.35),
-        factor_weights=screening_data.get("factor_weights", {}),
-        scoring_profile=_optional_mapping(
-            screening_data, "scoring_profile", filepath, allowed_keys=_SCORING_PROFILE_KEYS
-        ),
+        tech_weight=_validate_tech_weight(screening_data, filepath),
+        factor_weights=_validate_factor_weights(screening_data, filepath),
+        scoring_profile=_scoring_profile(screening_data, filepath),
         risk_profile=_optional_mapping(
             screening_data, "risk_profile", filepath, allowed_keys=_RISK_PROFILE_KEYS
         ),
-        portfolio_profile=_optional_mapping(
-            screening_data, "portfolio_profile", filepath, allowed_keys=_PORTFOLIO_PROFILE_KEYS
-        ),
+        portfolio_profile=_portfolio_profile(screening_data, filepath),
         scorecard_profile=_optional_mapping(
             screening_data, "scorecard_profile", filepath, allowed_keys=_SCORECARD_PROFILE_KEYS
         ),
         event_profile=_optional_mapping(
             screening_data, "event_profile", filepath, allowed_keys=_EVENT_PROFILE_KEYS
         ),
-        ranking_hints=screening_data.get("ranking_hints", ""),
-        max_output=screening_data.get("max_output", 5),
+        ranking_hints=safe_text(screening_data.get("ranking_hints")),
+        max_output=_validate_max_output(screening_data, filepath),
     )
 
+    name = safe_text(data.get("name")) or filepath.stem
     return Strategy(
-        name=data.get("name", filepath.stem),
-        display_name=data.get("display_name", data.get("name", filepath.stem)),
-        description=data.get("description", ""),
-        version=str(data.get("version", "1")),
-        category=data.get("category", "trend"),
-        tags=list(data.get("tags", []) or []),
+        name=name,
+        display_name=safe_text(data.get("display_name")) or name,
+        description=safe_text(data.get("description")),
+        version=safe_text(data.get("version")) or "1",
+        category=safe_text(data.get("category")) or "trend",
+        tags=_string_list(data.get("tags")),
         style=_strategy_style(data, filepath),
         screening=screening,
     )
@@ -308,7 +326,7 @@ def list_strategies(strategies_dir: Path | None = None) -> list[StrategyInfo]:
             required_snapshot_fields=_required_snapshot_fields(s.screening.hard_filters),
             required_daily_fields=_required_daily_fields(s.screening.hard_filters),
             active_filters=_active_hard_filters(s.screening.hard_filters),
-            factor_weights={key: float(value) for key, value in s.screening.factor_weights.items()},
+            factor_weights=_clean_factor_weights(s.screening.factor_weights),
             profile_keys=_strategy_profile_keys(s.screening),
             style=_style_to_dict(s.style),
         ))
@@ -425,7 +443,7 @@ def _strategy_facet(
         if isinstance(raw_values, str):
             raw_values = [raw_values]
         for raw_value in raw_values:
-            value = str(raw_value).strip()
+            value = safe_text(raw_value)
             if value:
                 groups.setdefault(value, []).append(item.name)
     values = [
@@ -564,7 +582,8 @@ def match_strategies(
 
     results.sort(key=lambda item: (-float(item["score"]), str(item["name"])))
     if limit is not None:
-        results = results[:max(limit, 0)]
+        eff_limit = safe_int(limit, default=len(results))
+        results = results[:max(eff_limit, 0)]
     return results
 
 
@@ -666,7 +685,7 @@ def _strategy_compare_summary(strategy: Strategy, *, daily_required: bool) -> di
         "data_requirements": _strategy_data_requirements(strategy, daily_required=daily_required),
         "requires_daily_features": daily_required,
         "active_filters": _active_hard_filters(strategy.screening.hard_filters),
-        "factor_weights": {key: float(value) for key, value in strategy.screening.factor_weights.items()},
+        "factor_weights": _clean_factor_weights(strategy.screening.factor_weights),
         "profile_keys": _strategy_profile_keys(strategy.screening),
     }
 
@@ -748,14 +767,17 @@ def _mapping_diff(base: dict[str, object], target: dict[str, object]) -> dict[st
 
 def _numeric_mapping_diff(base: dict[str, object], target: dict[str, object]) -> dict[str, object]:
     diff = _mapping_diff(
-        {key: float(value) for key, value in base.items()},
-        {key: float(value) for key, value in target.items()},
+        _clean_factor_weights(base),
+        _clean_factor_weights(target),
     )
     changed = diff.get("changed", {})
     if isinstance(changed, dict):
         for item in changed.values():
             if isinstance(item, dict):
-                item["delta"] = round(float(item["target"]) - float(item["base"]), 6)
+                t_val = finite_float(item.get("target"))
+                b_val = finite_float(item.get("base"))
+                if t_val is not None and b_val is not None:
+                    item["delta"] = round(t_val - b_val, 6)
     return diff
 
 
@@ -792,6 +814,8 @@ def _required_snapshot_fields(filters_config: HardFilterConfig) -> list[str]:
         fields.append("name")
     if filters_config.amount_min is not None:
         fields.append("amount")
+    if filters_config.avg_amount_usd_min is not None:
+        fields.append("avg_amount_usd")
     if filters_config.price_min is not None or filters_config.price_max is not None:
         fields.append("price")
     if filters_config.market_cap_min is not None or filters_config.market_cap_max is not None:
@@ -877,16 +901,16 @@ def _strategy_style(data: dict, filepath: Path) -> StrategyStyle:
         raise ValueError(f"Invalid style section in strategy file: {filepath}")
     _raise_unknown_keys(raw, _STYLE_KEYS, f"style section of {filepath.name}")
     inferred = _infer_strategy_style(
-        category=str(data.get("category", "trend")),
-        tags=[str(item) for item in data.get("tags", []) or []],
+        category=safe_text(data.get("category")) or "trend",
+        tags=_string_list(data.get("tags")),
     )
     return StrategyStyle(
-        risk_profile=str(raw.get("risk_profile") or inferred.risk_profile),
-        holding_period=str(raw.get("holding_period") or inferred.holding_period),
-        execution_style=str(raw.get("execution_style") or inferred.execution_style),
+        risk_profile=safe_text(raw.get("risk_profile")) or inferred.risk_profile,
+        holding_period=safe_text(raw.get("holding_period")) or inferred.holding_period,
+        execution_style=safe_text(raw.get("execution_style")) or inferred.execution_style,
         market_regime=_string_list(raw.get("market_regime") or inferred.market_regime),
-        capital_profile=str(raw.get("capital_profile") or inferred.capital_profile),
-        ui_badge=str(raw.get("ui_badge") or inferred.ui_badge),
+        capital_profile=safe_text(raw.get("capital_profile")) or inferred.capital_profile,
+        ui_badge=safe_text(raw.get("ui_badge")) or inferred.ui_badge,
     )
 
 
@@ -946,10 +970,10 @@ def _style_to_dict(style: StrategyStyle) -> dict[str, object]:
 
 
 def _string_list(value: object) -> list[str]:
-    if isinstance(value, list):
-        return [str(item) for item in value if str(item).strip()]
+    if isinstance(value, (list, tuple, set)):
+        return [cleaned for item in value if (cleaned := safe_text(item))]
     if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
+        return [cleaned for item in value.split(",") if (cleaned := safe_text(item))]
     return []
 
 
@@ -1039,6 +1063,82 @@ def _raise_unknown_keys(data: dict, allowed_keys: set[str], context: str) -> Non
         )
 
 
+def _validate_max_output(screening_data: dict, filepath: Path) -> int:
+    if "max_output" not in screening_data or screening_data["max_output"] is None:
+        return 5
+    raw = screening_data["max_output"]
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise ValueError(
+            f"Invalid screening.max_output in {filepath.name}: {raw!r} (expected integer >= 1)"
+        )
+    return raw
+
+
+def _validate_tech_weight(screening_data: dict, filepath: Path) -> float:
+    if "tech_weight" not in screening_data or screening_data["tech_weight"] is None:
+        return 0.35
+    raw = screening_data["tech_weight"]
+    val = finite_float(raw)
+    if val is None or not (0.0 <= val <= 1.0):
+        raise ValueError(
+            f"Invalid screening.tech_weight in {filepath.name}: {raw!r} "
+            "(expected finite float between 0.0 and 1.0)"
+        )
+    return val
+
+
+def _validate_factor_weights(screening_data: dict, filepath: Path) -> dict[str, float]:
+    raw = screening_data.get("factor_weights", {})
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid factor_weights section in strategy file: {filepath}")
+    cleaned: dict[str, float] = {}
+    for key, value in raw.items():
+        num = finite_float(value)
+        if num is None:
+            raise ValueError(
+                f"Invalid screening.factor_weights.{key} in {filepath.name}: {value!r} "
+                "(expected finite float)"
+            )
+        cleaned[str(key)] = num
+    return cleaned
+
+
+def _scoring_profile(screening_data: dict, filepath: Path) -> dict:
+    profile = _optional_mapping(
+        screening_data, "scoring_profile", filepath, allowed_keys=_SCORING_PROFILE_KEYS
+    )
+    if "factor_rank_blend" in profile:
+        raw = profile["factor_rank_blend"]
+        err = (
+            f"Invalid scoring_profile.factor_rank_blend in {filepath.name}: {raw!r} "
+            "(expected finite float between 0.0 and 1.0)"
+        )
+        if isinstance(raw, bool):
+            raise ValueError(err)
+        try:
+            val = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(err) from exc
+        if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+            raise ValueError(err)
+    return profile
+
+
+def _portfolio_profile(screening_data: dict, filepath: Path) -> dict:
+    profile = _optional_mapping(
+        screening_data, "portfolio_profile", filepath, allowed_keys=_PORTFOLIO_PROFILE_KEYS
+    )
+    mode = str(profile.get("mode", "soft")).strip().lower()
+    if mode not in _PORTFOLIO_MODES:
+        raise ValueError(
+            f"Invalid portfolio_profile.mode in {filepath.name}: {profile.get('mode')!r} "
+            f"(expected one of: {', '.join(sorted(_PORTFOLIO_MODES))})"
+        )
+    return profile
+
+
 def _optional_mapping(
     data: dict,
     key: str,
@@ -1053,3 +1153,131 @@ def _optional_mapping(
         raise ValueError(f"Invalid {key} section in strategy file: {filepath}")
     _raise_unknown_keys(value, allowed_keys, f"{key} section of {filepath.name}")
     return value
+
+
+_OVERRIDE_NUMERIC_FILTERS = {
+    "price_min",
+    "price_max",
+    "amount_min",
+    "avg_amount_usd_min",
+    "market_cap_min",
+    "market_cap_max",
+    "pe_ttm_min",
+    "pe_ttm_max",
+    "pb_min",
+    "pb_max",
+    "volume_ratio_min",
+    "turnover_rate_min",
+    "change_pct_min",
+    "change_pct_max",
+    "change_60d_min",
+    "change_60d_max",
+}
+_OVERRIDE_BOOL_FILTERS = {"exclude_st", "require_ma_bullish", "require_price_above_ma20"}
+_ALLOWED_OVERRIDE_KEYS = {"hard_filters", "factor_weights", "max_same_bucket", "tech_weight"}
+
+
+def apply_strategy_overrides(strat: Strategy, overrides: dict[str, Any] | None) -> Strategy:
+    """Return a deep-copied Strategy with strictly validated in-memory parameter overrides."""
+    if not overrides:
+        return strat
+    if not isinstance(overrides, dict):
+        raise ValueError("strategy_overrides must be a JSON object")
+    unknown_top = sorted(set(overrides.keys()) - _ALLOWED_OVERRIDE_KEYS)
+    if unknown_top:
+        raise ValueError(f"Unknown strategy_overrides keys: {', '.join(unknown_top)}")
+
+    cloned = copy.deepcopy(strat)
+    hf = cloned.screening.hard_filters
+
+    if "hard_filters" in overrides and overrides["hard_filters"] is not None:
+        raw_hf = overrides["hard_filters"]
+        if not isinstance(raw_hf, dict):
+            raise ValueError("strategy_overrides.hard_filters must be an object")
+        allowed_hf = _OVERRIDE_NUMERIC_FILTERS | _OVERRIDE_BOOL_FILTERS
+        unknown_hf = sorted(set(raw_hf.keys()) - allowed_hf)
+        if unknown_hf:
+            raise ValueError(f"Unsupported hard_filters override(s): {', '.join(unknown_hf)}")
+        for k, v in raw_hf.items():
+            if k in _OVERRIDE_BOOL_FILTERS:
+                if not isinstance(v, bool):
+                    raise ValueError(f"hard_filters.{k} override must be a boolean")
+                setattr(hf, k, v)
+            else:
+                if v is None or v == "":
+                    setattr(hf, k, None)
+                else:
+                    num = finite_float(v)
+                    if num is None:
+                        raise ValueError(f"hard_filters.{k} override must be a finite number or null")
+                    setattr(hf, k, num)
+
+    if "factor_weights" in overrides and overrides["factor_weights"] is not None:
+        raw_fw = overrides["factor_weights"]
+        if not isinstance(raw_fw, dict):
+            raise ValueError("strategy_overrides.factor_weights must be an object")
+        merged_fw = dict(cloned.screening.factor_weights or {})
+        for k, v in raw_fw.items():
+            key_txt = safe_text(k, max_len=48)
+            if not key_txt or isinstance(k, bool):
+                raise ValueError(f"Invalid factor_weights key: {k!r}")
+            num = finite_float(v)
+            if num is None or num < 0.0 or num > 100.0:
+                raise ValueError(f"factor_weights.{key_txt} must be a finite number between 0 and 100")
+            merged_fw[key_txt] = round(num, 4)
+        cloned.screening.factor_weights = merged_fw
+
+    if "tech_weight" in overrides and overrides["tech_weight"] is not None:
+        tw = finite_float(overrides["tech_weight"])
+        if tw is None or tw < 0.0 or tw > 1.0:
+            raise ValueError("strategy_overrides.tech_weight must be between 0.0 and 1.0")
+        cloned.screening.tech_weight = round(tw, 4)
+
+    if "max_same_bucket" in overrides and overrides["max_same_bucket"] is not None:
+        raw_mb = overrides["max_same_bucket"]
+        if isinstance(raw_mb, bool) or not isinstance(raw_mb, int) or raw_mb < 1 or raw_mb > 10:
+            raise ValueError("strategy_overrides.max_same_bucket must be an integer between 1 and 10")
+        profile = dict(cloned.screening.portfolio_profile or {})
+        profile["max_same_bucket"] = raw_mb
+        if "mode" not in profile:
+            profile["mode"] = "hard_cap"
+        cloned.screening.portfolio_profile = profile
+
+    return cloned
+
+
+def strategy_to_yaml(strat: Strategy, *, custom_name: str | None = None) -> str:
+    """Serialize a Strategy (including any in-memory overrides) to valid AlphaSift strategy YAML."""
+    name = safe_text(custom_name, max_len=64) if custom_name else strat.name
+    hf_dict = {
+        k: v
+        for k, v in asdict(strat.screening.hard_filters).items()
+        if v is not None and not (k in {"require_ma_bullish", "require_price_above_ma20"} and v is False)
+    }
+    screening_payload: dict[str, Any] = {
+        "enabled": bool(strat.screening.enabled),
+        "market_scope": list(strat.screening.market_scope or ["cn"]),
+        "hard_filters": hf_dict,
+        "tech_weight": float(strat.screening.tech_weight),
+        "factor_weights": dict(strat.screening.factor_weights or {}),
+    }
+    for prof_key in ("scoring_profile", "risk_profile", "portfolio_profile", "scorecard_profile", "event_profile"):
+        prof_val = getattr(strat.screening, prof_key, None)
+        if prof_val:
+            screening_payload[prof_key] = prof_val
+    if strat.screening.ranking_hints:
+        screening_payload["ranking_hints"] = strat.screening.ranking_hints
+    screening_payload["max_output"] = int(strat.screening.max_output)
+
+    doc: dict[str, Any] = {
+        "name": name,
+        "display_name": strat.display_name,
+        "description": strat.description,
+        "version": str(strat.version),
+        "category": strat.category,
+        "tags": list(strat.tags or []),
+        "style": {k: v for k, v in asdict(strat.style).items() if v},
+        "screening": screening_payload,
+    }
+    return yaml.safe_dump(doc, allow_unicode=True, sort_keys=False)
+

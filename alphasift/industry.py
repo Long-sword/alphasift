@@ -11,11 +11,19 @@ from pathlib import Path
 
 import pandas as pd
 
+from alphasift.jsonutil import atomic_write_strict_json, atomic_write_text, finite_float, safe_int
 from alphasift.normalize import (
-    normalize_code as _normalize_code,
+    normalize_code,
     safe_float as _safe_float,
     safe_text as _safe_text,
 )
+
+
+def _normalize_code(value: object) -> str:
+    # Structured code fields only; keeps 0700.HK / AAPL from collapsing into
+    # A-share-looking digits (000700) and picking up the wrong mapping.
+    return normalize_code(value, allow_ticker=True)
+
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _AKSHARE_BOARD_CACHE_SCHEMA = "v1"
@@ -50,6 +58,29 @@ _FIELD_ALIASES = {
 }
 
 
+def _normalize_map_files(map_files: object) -> list[str | Path]:
+    if map_files is None or isinstance(map_files, bool):
+        return []
+    if isinstance(map_files, Path):
+        return [map_files] if map_files.parts else []
+    if isinstance(map_files, str):
+        return [part.strip() for part in map_files.split(",") if part.strip()]
+    if isinstance(map_files, (list, tuple, set)):
+        items: list[str | Path] = []
+        for item in map_files:
+            if isinstance(item, bool):
+                continue
+            if isinstance(item, Path):
+                if item.parts:
+                    items.append(item)
+            elif isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned:
+                    items.append(cleaned)
+        return items
+    return []
+
+
 def enrich_industry_concepts(
     df: pd.DataFrame,
     *,
@@ -77,7 +108,7 @@ def enrich_industry_concepts(
             result[field] = ""
 
     mapping: dict[str, dict[str, object]] = {}
-    for path_like in map_files or []:
+    for path_like in _normalize_map_files(map_files):
         file_mapping = load_industry_map(path_like)
         trend_mapping, trend_note = _load_companion_board_heat_trends(path_like)
         if trend_mapping:
@@ -87,8 +118,9 @@ def enrich_industry_concepts(
         if trend_note:
             notes.append(trend_note)
 
-    if provider and provider.lower() not in {"", "none", "off", "false"}:
-        if provider.lower() == "akshare":
+    provider_key = _safe_text(provider).lower() if isinstance(provider, str) else ""
+    if provider_key and provider_key not in {"", "none", "off", "false"}:
+        if provider_key == "akshare":
             provider_mapping, provider_notes = fetch_akshare_board_map(
                 max_boards=max_boards,
                 cache_dir=provider_cache_dir,
@@ -96,8 +128,14 @@ def enrich_industry_concepts(
             )
             _merge_mapping(mapping, provider_mapping)
             notes.extend(provider_notes)
+        elif provider_key == "eastmoney":
+            provider_mapping, provider_notes = fetch_eastmoney_industry_map(
+                cache_dir=provider_cache_dir,
+            )
+            _merge_mapping(mapping, provider_mapping)
+            notes.extend(provider_notes)
         else:
-            notes.append(f"industry provider skipped: unsupported provider={provider}")
+            notes.append(f"industry provider skipped: unsupported provider={provider_key}")
 
     if not mapping:
         return result, notes
@@ -149,11 +187,11 @@ def load_industry_map(path_like: str | Path) -> dict[str, dict[str, object]]:
 
     mapping: dict[str, dict[str, object]] = {}
     for row in rows:
-        code = _normalize_code(row.get("code") or row.get("代码"))
+        code = _normalize_code(_first_row_value(row, ["code", "代码"]))
         if not code or code == "000000":
             continue
-        industry = _safe_text(row.get("industry") or row.get("行业") or row.get("所属行业"))
-        concepts = _safe_text(row.get("concepts") or row.get("概念") or row.get("概念题材"))
+        industry = _safe_text(_first_row_value(row, ["industry", "行业", "所属行业"]))
+        concepts = _safe_text(_first_row_value(row, ["concepts", "概念", "概念题材"]))
         item: dict[str, object] = {
             "industry": industry,
             "concepts": concepts,
@@ -184,7 +222,7 @@ def fetch_akshare_board_map(
     This is intentionally optional because it may require many third-party
     requests. For production, a cached CSV/JSON map is preferred.
     """
-    board_limit = max(int(max_boards), 1)
+    board_limit = max(safe_int(max_boards, default=80), 1)
     notes: list[str] = []
     resolved_cache_dir = _resolve_akshare_board_cache_dir(cache_dir)
     cache_path = (
@@ -228,6 +266,8 @@ def fetch_akshare_board_map(
             except Exception as exc:
                 notes.append(f"akshare {field} board skipped {board}: {exc}")
                 continue
+            if members is None or not isinstance(members, pd.DataFrame) or members.empty:
+                continue
             heat_score = _board_heat_score(
                 change_pct=_safe_float(board_item.get("change_pct")),
                 rank=_safe_float(board_item.get("rank")),
@@ -238,16 +278,18 @@ def fetch_akshare_board_map(
                 rank=_safe_float(board_item.get("rank")),
             )
             for _, row in members.iterrows():
-                code = _normalize_code(row.get("代码") or row.get("code"))
+                code = _normalize_code(_first_row_value(row, ["代码", "code"]))
                 if not code or code == "000000":
                     continue
                 item = mapping.setdefault(code, {"industry": "", "concepts": ""})
                 if field == "industry" and not item["industry"]:
                     item["industry"] = board
-                    if board_item.get("rank") is not None:
-                        item["industry_rank"] = int(float(board_item["rank"]))
-                    if board_item.get("change_pct") is not None:
-                        item["industry_change_pct"] = _safe_float(board_item.get("change_pct"))
+                    rank_val = _safe_float(board_item.get("rank"))
+                    if rank_val is not None:
+                        item["industry_rank"] = int(rank_val)
+                    chg_val = _safe_float(board_item.get("change_pct"))
+                    if chg_val is not None:
+                        item["industry_change_pct"] = chg_val
                     item["industry_heat_score"] = heat_score
                 elif field == "concepts":
                     item["concepts"] = _merge_label_text(item.get("concepts", ""), board)
@@ -264,6 +306,129 @@ def fetch_akshare_board_map(
         if cache_note:
             notes.append(cache_note)
     return mapping, notes
+
+
+_EASTMONEY_INDUSTRY_CACHE_NAME = "eastmoney_industry_map_v1.json"
+_EASTMONEY_INDUSTRY_CACHE_TTL_SECONDS = 7 * 24 * 3600
+
+
+def fetch_eastmoney_industry_map(
+    *,
+    cache_dir: str | Path | None | object = _CACHE_DIR_UNSET,
+    cache_ttl_seconds: float = _EASTMONEY_INDUSTRY_CACHE_TTL_SECONDS,
+) -> tuple[dict[str, dict[str, object]], list[str]]:
+    """Return an A-share code -> industry map from EastMoney's screener API.
+
+    Industry labels change rarely, so the map is cached for a week. A full
+    pull is ~3 throttled requests. If the refresh fails, an expired cache is
+    still used because a stale label beats no label for diversity control.
+    """
+    notes: list[str] = []
+    resolved_dir = _resolve_akshare_board_cache_dir(cache_dir)
+    cache_path = resolved_dir / _EASTMONEY_INDUSTRY_CACHE_NAME if resolved_dir else None
+    stale_mapping: dict[str, dict[str, object]] | None = None
+    if cache_path is not None and cache_path.is_file():
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            cached = _normalize_cached_mapping(payload.get("mapping")) if isinstance(payload, dict) else None
+        except Exception:
+            cached = None
+        if cached:
+            eff_ttl_raw = finite_float(cache_ttl_seconds)
+            eff_ttl = (
+                max(0.0, eff_ttl_raw)
+                if eff_ttl_raw is not None
+                else _EASTMONEY_INDUSTRY_CACHE_TTL_SECONDS
+            )
+            age = time.time() - cache_path.stat().st_mtime
+            if age <= eff_ttl:
+                return cached, [f"eastmoney industry cache hit: rows={len(cached)}"]
+            stale_mapping = cached
+
+    try:
+        # The backfill runs on the screening path (often from overseas, where
+        # EastMoney is slow), so bound it like a snapshot source: the whole
+        # paged fetch, retries included, gets the snapshot call budget.
+        from alphasift.snapshot import _snapshot_call_timeout_seconds
+        from alphasift.source_guard import call_with_timeout
+
+        mapping = call_with_timeout(
+            _fetch_eastmoney_industry_rows,
+            timeout_sec=_snapshot_call_timeout_seconds(),
+            label="eastmoney industry backfill",
+        )
+    except Exception as exc:
+        if stale_mapping:
+            return stale_mapping, [
+                f"eastmoney industry refresh failed, using expired cache rows={len(stale_mapping)}: {exc}"
+            ]
+        return {}, [f"eastmoney industry provider failed: {exc}"]
+
+    notes.append(f"eastmoney industry map fetched: rows={len(mapping)}")
+    if cache_path is not None and mapping:
+        try:
+            atomic_write_strict_json(
+                cache_path,
+                {"provider": "eastmoney", "created_at": datetime.now().isoformat(), "mapping": mapping},
+                indent=None,
+            )
+        except OSError as exc:
+            notes.append(f"eastmoney industry cache write failed: {exc}")
+    return mapping, notes
+
+
+def _fetch_eastmoney_industry_rows() -> dict[str, dict[str, object]]:
+    from alphasift.snapshot import _eastmoney_get, _PageBudget
+
+    budget = _PageBudget("eastmoney industry", per_request_timeout=30.0)
+
+    url = "https://data.eastmoney.com/dataapi/xuangu/list"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": "https://data.eastmoney.com/xuangu/",
+    }
+    mapping: dict[str, dict[str, object]] = {}
+    page, page_size = 1, 2000
+    while True:
+        resp = _eastmoney_get(
+            url,
+            params={
+                "st": "SECURITY_CODE",
+                "sr": "1",
+                "ps": str(page_size),
+                "p": str(page),
+                "sty": "SECURITY_CODE,INDUSTRY",
+                "filter": '(MARKET+in+("上交所主板","深交所主板","深交所创业板","上交所科创板","北交所"))',
+                "source": "SELECT_SECURITIES",
+                "client": "WEB",
+            },
+            headers=headers,
+            timeout=budget.request_timeout(),
+        )
+        budget.pages += 1
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("eastmoney industry API returned malformed payload")
+        if not data.get("success"):
+            raise RuntimeError(f"eastmoney industry API error: {data.get('message', 'unknown')}")
+        raw_result = data.get("result")
+        result = raw_result if isinstance(raw_result, dict) else {}
+        raw_items = result.get("data")
+        items = raw_items if isinstance(raw_items, list) else []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            code = _normalize_code(item.get("SECURITY_CODE"))
+            industry = _safe_text(item.get("INDUSTRY"))
+            if code and industry:
+                mapping[code] = {"industry": industry}
+        total_count = max(safe_int(result.get("count"), default=0), 0)
+        if not items or page * page_size >= total_count:
+            break
+        page += 1
+    if not mapping:
+        raise RuntimeError("eastmoney industry API returned no rows")
+    return mapping
 
 
 def save_industry_map(mapping: dict[str, dict[str, object]], path_like: str | Path) -> Path:
@@ -291,9 +456,9 @@ def save_industry_map(mapping: dict[str, dict[str, object]], path_like: str | Pa
         for code, item in sorted(mapping.items())
     ]
     if path.suffix.lower() == ".json":
-        path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_strict_json(path, rows, indent=2)
     else:
-        pd.DataFrame(rows).to_csv(path, index=False, encoding="utf-8")
+        atomic_write_text(path, pd.DataFrame(rows).to_csv(index=False))
     return path
 
 
@@ -430,19 +595,29 @@ def _numeric_replacement_mask(field: str, incoming: pd.Series, current: pd.Serie
 def _resolve_akshare_board_cache_dir(cache_dir: str | Path | None | object) -> Path | None:
     if cache_dir is _CACHE_DIR_UNSET:
         return _default_akshare_board_cache_dir()
-    if cache_dir is None:
+    if cache_dir is None or isinstance(cache_dir, bool):
         return None
-    return Path(cache_dir)
+    if isinstance(cache_dir, Path):
+        return cache_dir if cache_dir.parts else None
+    if isinstance(cache_dir, str):
+        text = cache_dir.strip()
+        if not text:
+            return None
+        path = Path(text)
+        return path if path.parts else None
+    return None
 
 
 def _default_akshare_board_cache_dir() -> Path:
+    from alphasift.config import default_data_dir
+
     explicit = (
         os.getenv("ALPHASIFT_INDUSTRY_PROVIDER_CACHE_DIR", "").strip()
         or os.getenv("INDUSTRY_PROVIDER_CACHE_DIR", "").strip()
     )
     if explicit:
         return Path(explicit)
-    data_dir = Path(os.getenv("ALPHASIFT_DATA_DIR", str(_PROJECT_ROOT / "data")))
+    data_dir = default_data_dir()
     return data_dir / "industry_provider_cache"
 
 
@@ -452,15 +627,18 @@ def _resolve_cache_ttl_seconds(
     cache_ttl_hours: float | None,
 ) -> float:
     if cache_ttl_seconds is not None:
-        return float(cache_ttl_seconds)
+        sec_val = finite_float(cache_ttl_seconds)
+        return max(0.0, sec_val) if sec_val is not None else 24.0 * 3600
     if cache_ttl_hours is not None:
-        return float(cache_ttl_hours) * 3600
+        hr_val = finite_float(cache_ttl_hours)
+        return max(0.0, hr_val) * 3600 if hr_val is not None else 24.0 * 3600
     raw_hours = (
         os.getenv("ALPHASIFT_INDUSTRY_PROVIDER_CACHE_TTL_HOURS", "").strip()
         or os.getenv("INDUSTRY_PROVIDER_CACHE_TTL_HOURS", "").strip()
         or "24"
     )
-    return max(0.0, float(raw_hours)) * 3600
+    env_hours = finite_float(raw_hours)
+    return max(0.0, env_hours if env_hours is not None else 24.0) * 3600
 
 
 def _akshare_board_cache_path(cache_dir: Path, *, max_boards: int) -> Path:
@@ -475,12 +653,13 @@ def _read_akshare_board_cache(
 ) -> tuple[dict[str, dict[str, object]] | None, str]:
     try:
         stat = path.stat()
-    except FileNotFoundError:
+    except OSError:
         return None, ""
-    if ttl_seconds <= 0:
+    eff_ttl = finite_float(ttl_seconds)
+    if eff_ttl is None or eff_ttl <= 0:
         return None, f"industry provider cache expired: {path}"
     age_seconds = time.time() - stat.st_mtime
-    if age_seconds > ttl_seconds:
+    if age_seconds > eff_ttl:
         return None, f"industry provider cache expired: {path}"
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -491,7 +670,7 @@ def _read_akshare_board_cache(
     if (
         payload.get("schema") != _AKSHARE_BOARD_CACHE_SCHEMA
         or payload.get("provider") != "akshare"
-        or int(payload.get("max_boards", 0) or 0) != int(max_boards)
+        or safe_int(payload.get("max_boards"), default=-1) != safe_int(max_boards, default=-2)
     ):
         return None, f"industry provider cache skipped: {path} schema mismatch"
     mapping = _normalize_cached_mapping(payload.get("mapping"))
@@ -507,7 +686,6 @@ def _write_akshare_board_cache(
     max_boards: int,
 ) -> str:
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema": _AKSHARE_BOARD_CACHE_SCHEMA,
             "provider": "akshare",
@@ -515,9 +693,7 @@ def _write_akshare_board_cache(
             "created_at": datetime.now().isoformat(),
             "mapping": _json_safe_mapping(mapping),
         }
-        tmp_path = path.with_name(f".{path.name}.{time.time_ns()}.tmp")
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp_path.replace(path)
+        atomic_write_strict_json(path, payload, indent=2)
         return f"industry provider cache saved: {path} rows={len(mapping)}"
     except Exception as exc:
         return f"industry provider cache skipped: {path} error={exc}"
@@ -579,14 +755,16 @@ def _board_names(df: pd.DataFrame) -> list[str]:
 
 
 def _board_items(df: pd.DataFrame) -> list[dict[str, object]]:
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return []
     items: list[dict[str, object]] = []
-    for idx, row in df.iterrows():
+    for pos, (_, row) in enumerate(df.iterrows(), start=1):
         name = _first_row_value(row, ["板块名称", "名称", "name"])
         if not _safe_text(name):
             continue
         rank = _safe_float(_first_row_value(row, ["排名", "序号", "rank"]))
         if rank is None:
-            rank = float(idx + 1)
+            rank = float(pos)
         change_pct = _safe_float(_first_row_value(row, ["涨跌幅", "涨幅", "change_pct"]))
         items.append({
             "name": _safe_text(name),
@@ -663,10 +841,18 @@ def load_board_heat_trends(
             "heat": heat,
         })
 
+    eff_window = max(safe_int(window_size, default=5), 1)
+    eff_hot_score = finite_float(hot_score)
+    if eff_hot_score is None:
+        eff_hot_score = 60.0
+    eff_cooling_threshold = finite_float(cooling_threshold)
+    if eff_cooling_threshold is None:
+        eff_cooling_threshold = 5.0
+
     trends: dict[str, dict[str, object]] = {}
     for board, rows in grouped.items():
         ordered = sorted(rows, key=lambda item: str(item.get("generated_at", "")))
-        recent = ordered[-max(int(window_size), 1):]
+        recent = ordered[-eff_window:]
         heat_values = [
             heat
             for heat in (_safe_float(item.get("heat")) for item in recent)
@@ -681,7 +867,7 @@ def load_board_heat_trends(
         previous = heat_values[-2] if len(heat_values) >= 2 else last
         trend_score = last - first
         cooling_score = max(previous - last, 0.0)
-        persistence_score = sum(1 for heat in heat_values if heat >= hot_score) / len(heat_values) * 100
+        persistence_score = sum(1 for heat in heat_values if heat >= eff_hot_score) / len(heat_values) * 100
         trends[board] = {
             "board_heat_latest_score": round(last, 4),
             "board_heat_trend_score": round(trend_score, 4),
@@ -692,8 +878,8 @@ def load_board_heat_trends(
                 trend_score=trend_score,
                 cooling_score=cooling_score,
                 persistence_score=persistence_score,
-                hot_score=hot_score,
-                cooling_threshold=cooling_threshold,
+                hot_score=eff_hot_score,
+                cooling_threshold=eff_cooling_threshold,
             ),
         }
     return trends
@@ -711,7 +897,7 @@ def _apply_board_heat_trends(
         best = max(
             matches,
             key=lambda trend: (
-                int(trend.get("board_heat_observations", 0) or 0),
+                safe_int(trend.get("board_heat_observations"), default=0),
                 _safe_float(trend.get("board_heat_latest_score")) or 0.0,
                 abs(_safe_float(trend.get("board_heat_trend_score")) or 0.0),
             ),
@@ -763,8 +949,13 @@ def _merge_summary_text(left: object, right: object, *, limit: int = 8) -> str:
 
 def _first_row_value(row: dict | pd.Series, columns: list[str]) -> object:
     for column in columns:
-        if column in row:
-            return row.get(column)
+        if column not in row:
+            continue
+        val = row.get(column)
+        if isinstance(val, pd.Series):
+            val = next((elem for elem in val.tolist() if _safe_text(elem)), None)
+        if _safe_text(val):
+            return val
     return None
 
 
@@ -812,18 +1003,22 @@ def _board_heat_state(
 
 
 def _board_heat_score(*, change_pct: float | None, rank: float | None) -> float:
+    chg = finite_float(change_pct)
+    rnk = finite_float(rank)
     score = 50.0
-    if change_pct is not None:
-        score += change_pct * 6.0
-    if rank is not None and rank > 0:
-        score += max(0.0, 12.0 - min(rank, 12.0))
+    if chg is not None:
+        score += chg * 6.0
+    if rnk is not None and rnk > 0:
+        score += max(0.0, 12.0 - min(rnk, 12.0))
     return round(max(0.0, min(score, 100.0)), 4)
 
 
 def _board_heat_summary(board: str, *, change_pct: float | None, rank: float | None) -> str:
+    chg = finite_float(change_pct)
+    rnk = finite_float(rank)
     parts = [board]
-    if change_pct is not None:
-        parts.append(f"{change_pct:+.2f}%")
-    if rank is not None:
-        parts.append(f"rank={int(rank)}")
+    if chg is not None:
+        parts.append(f"{chg:+.2f}%")
+    if rnk is not None:
+        parts.append(f"rank={int(rnk)}")
     return ":".join(parts)

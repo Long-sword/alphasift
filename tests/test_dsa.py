@@ -137,3 +137,149 @@ def test_apply_dsa_overlay_uses_structured_scores_for_final_rerank():
     assert reranked[1].code == "BBB"
     assert reranked[1].rank == 2
     assert reranked[0].final_score > reranked[1].final_score
+
+
+def test_dsa_overlay_and_extractors_scrub_nan_inf_and_bool_scores(monkeypatch):
+    import math
+    from alphasift.dsa import analyze_picks_with_dsa
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "query_id": "q-inf",
+                "report": {
+                    "summary": {
+                        "sentiment_score": float("inf"),
+                        "operation_advice": "买入",
+                        "trend_prediction": "看多",
+                    },
+                    "details": {
+                        "context_snapshot": {
+                            "trend_result": {
+                                "signal_score": True,
+                                "risk_factors": [],
+                            }
+                        }
+                    },
+                },
+            }
+
+    monkeypatch.setattr("alphasift.dsa.requests.post", lambda *a, **kw: FakeResp())
+
+    p1 = Pick(rank=1, code="600519", name="贵州茅台", final_score=float("nan"), screen_score=80.0)
+    p2 = Pick(rank=2, code="000858", name="五粮液", final_score=50.0, screen_score=50.0)
+
+    analyzed, deg = analyze_picks_with_dsa(
+        [p1, p2],
+        run_id="r71",
+        api_url="http://example.test",
+        max_picks=1,
+    )
+    assert deg == []
+    assert analyzed[0].deep_analysis_signal_score is None
+    assert analyzed[0].deep_analysis_sentiment_score is None
+
+    reranked = apply_dsa_overlay(analyzed)
+    assert [p.code for p in reranked] == ["000858", "600519"]
+    assert all(math.isfinite(float(p.final_score)) for p in reranked)
+    # p1 starts at scrubbed 0.0 + 8.0 ("买入") + 4.0 ("看多") == 12.0 without bool signal_score penalty (-9.8)
+    assert reranked[1].final_score == 12.0
+
+
+def test_dsa_guards_timeouts_urls_na_summaries_and_risk_flags(monkeypatch):
+    from alphasift.dsa import (
+        _compute_dsa_overlay_score,
+        _extract_risk_flags,
+        analyze_picks_with_dsa,
+        call_dsa_analysis,
+        check_dsa_readiness,
+        extract_deep_analysis_summary,
+    )
+
+    assert check_dsa_readiness("   ")["status"] == "missing_url"
+
+    seen_timeouts: list[tuple[str, object]] = []
+
+    class ReadyResp:
+        status_code = 200
+        text = "ok"
+
+    class PostResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"query_id": None, "summary": "NA", "report": {"summary": {"analysis_summary": "ok"}}}
+
+    monkeypatch.setattr(
+        "alphasift.dsa.requests.get",
+        lambda url, **kw: seen_timeouts.append((url, kw.get("timeout"))) or ReadyResp(),
+    )
+    monkeypatch.setattr(
+        "alphasift.dsa.requests.post",
+        lambda url, **kw: seen_timeouts.append((url, kw.get("timeout"))) or PostResp(),
+    )
+
+    probe = check_dsa_readiness("  http://example.test/  ", timeout_sec=float("nan"))
+    assert probe["available"] is True
+    call_dsa_analysis("http://example.test/api/v1/analysis/analyze", stock_code="600519", timeout_sec=True)  # type: ignore[arg-type]
+    call_dsa_analysis("http://example.test/api/v1/analysis/analyze", stock_code="600519", timeout_sec=-1.0)
+    assert seen_timeouts == [
+        ("http://example.test/api/v1/analysis/analyze", 5.0),
+        ("http://example.test/api/v1/analysis/analyze", 120.0),
+        ("http://example.test/api/v1/analysis/analyze", 120.0),
+    ]
+
+    assert (
+        extract_deep_analysis_summary({
+            "summary": "NA",
+            "report": {"summary": {"analysis_summary": "nan", "conclusion": "Real conclusion"}},
+        })
+        == "Real conclusion"
+    )
+    assert _extract_risk_flags({"risk_factors": [None, float("nan"), "NA", "pledge"]}) == ["pledge"]
+
+    p = Pick(
+        rank=1,
+        code="600519",
+        name="贵州茅台",
+        final_score=80.0,
+        screen_score=80.0,
+        deep_analysis_operation_advice=None,  # type: ignore[arg-type]
+        deep_analysis_trend_prediction=float("nan"),  # type: ignore[arg-type]
+        deep_analysis_risk_flags="high_debt",  # type: ignore[arg-type]
+    )
+    assert _compute_dsa_overlay_score(p) == -2.0
+
+    analyzed, deg = analyze_picks_with_dsa(
+        [Pick(rank=1, code="600519", name="贵州茅台", final_score=80.0, screen_score=80.0)],
+        run_id="r72",
+        api_url="  http://example.test/ ",
+        max_picks=1,
+    )
+    assert deg == []
+    assert analyzed[0].deep_analysis_query_id == ""
+
+
+def test_dsa_url_validation_query_insertion_and_invalid_readiness():
+    import pytest
+    from alphasift.dsa import build_dsa_analyze_url, call_dsa_analysis, check_dsa_readiness
+
+    assert (
+        build_dsa_analyze_url("https://example.test?token=1")
+        == "https://example.test/api/v1/analysis/analyze?token=1"
+    )
+    for bad in (True, "", "file:///etc/passwd", "http://[bad", "https://example.test/a b"):
+        with pytest.raises(ValueError, match="http:// or https://"):
+            build_dsa_analyze_url(bad)  # type: ignore[arg-type]
+
+    for bad in ("http://[bad", "file:///etc/passwd", True):
+        probe = check_dsa_readiness(bad)  # type: ignore[arg-type]
+        assert probe["available"] is False
+        assert probe["status"] == "invalid_url"
+
+    with pytest.raises(ValueError, match="http:// or https://"):
+        call_dsa_analysis("file:///etc/passwd", stock_code="600519")

@@ -71,6 +71,33 @@ def test_cli_hotspots_provider_none_explain_does_not_call_network(monkeypatch, c
     assert "hotspots=0 provider=none" in out
 
 
+def test_cli_markets_command(monkeypatch, capsys):
+    import pytest
+
+    monkeypatch.setattr(sys, "argv", ["alphasift", "markets"])
+    main()
+    table_out = capsys.readouterr().out
+    assert "China A-shares" in table_out
+    assert "United States" in table_out
+
+    monkeypatch.setattr(sys, "argv", ["alphasift", "markets", "--json"])
+    main()
+    all_payload = json.loads(capsys.readouterr().out)
+    assert len(all_payload["markets"]) == 7
+    assert {item["id"] for item in all_payload["markets"]} == {"cn", "us", "hk", "jp", "kr", "tw", "in"}
+
+    monkeypatch.setattr(sys, "argv", ["alphasift", "markets", "--market", "US", "--json"])
+    main()
+    us_payload = json.loads(capsys.readouterr().out)
+    assert us_payload["market"]["id"] == "us"
+    assert us_payload["market"]["currency"] == "USD"
+
+    monkeypatch.setattr(sys, "argv", ["alphasift", "markets", "--market", "bad_mkt"])
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+    assert exc_info.value.code == 2
+
+
 def test_cli_strategies_json_exposes_catalog_metadata(monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["alphasift", "strategies", "--json"])
 
@@ -710,3 +737,230 @@ def test_cli_doctor_dsa_readiness_explain_uses_configured_url(monkeypatch, capsy
     out = capsys.readouterr().out
     assert "dsa status=route_present available=True" in out
     assert "http://localhost:8000/api/v1/analysis/analyze" in out
+
+
+def test_evaluate_strategies_explain_prints_reviews_per_window():
+    from alphasift.cli import _format_evaluate_strategies_explain
+
+    def review(failures):
+        return {"summary": {"failure_count": failures}, "dimensions": {}, "recommendations": []}
+
+    text = _format_evaluate_strategies_explain(
+        {
+            "price_path_window_days": [5, 20],
+            "strategy_summaries": [],
+            "failure_review": review(1),
+            "window_reviews": [
+                {"window_days": 5, "event_signal_review": {}, "failure_review": review(1)},
+                {"window_days": 20, "event_signal_review": {}, "failure_review": review(4)},
+            ],
+        }
+    )
+
+    assert "-- T+5 reviews --" in text
+    assert "-- T+20 reviews --" in text
+    assert text.index("failures=1") < text.index("-- T+20 reviews --") < text.index("failures=4")
+
+
+def test_cli_version_flag_prints_package_version(monkeypatch, capsys):
+    import pytest
+    from alphasift import __version__
+
+    monkeypatch.setattr(sys, "argv", ["alphasift", "--version"])
+    with pytest.raises(SystemExit) as exc_info:
+        main()
+    assert exc_info.value.code == 0
+    assert f"alphasift {__version__}" in capsys.readouterr().out
+
+
+def test_cli_safe_float_rejects_bool_and_non_finite_values():
+    from alphasift.cli import _industry_cache_history_records, _safe_float
+    from alphasift.jsonutil import dumps_strict_json
+
+    for bad in (None, "", "-", "--", "nan", "<NA>", True, False, float("inf"), float("-inf"), float("nan"), "inf", "-Infinity"):
+        assert _safe_float(bad) is None
+
+    assert _safe_float("12.5%") == 12.5
+    assert _safe_float("1,024.5") == 1024.5
+    assert _safe_float(-3.5) == -3.5
+
+    records = _industry_cache_history_records(
+        {
+            "600519": {"board_heat_summary": "白酒:热度高", "board_heat_score": float("inf")},
+            "000858": {"board_heat_summary": "白酒:热度高", "board_heat_score": "88.5"},
+        },
+        generated_at="2026-11-26T00:00:00Z",
+    )
+    assert len(records) == 1
+    assert records[0]["code_count"] == 2
+    assert records[0]["max_board_heat_score"] == 88.5
+    assert "88.5" in dumps_strict_json(records[0], indent=None)
+
+
+def test_cli_formatters_scrub_nonfinite_and_bool_values():
+    import types
+
+    from alphasift.cli import (
+        _fmt_optional_float,
+        _fmt_pct,
+        _format_failure_review_explain,
+        _format_market_stats_explain,
+        _format_partial_benchmark,
+        _format_pattern_scan_explain,
+        _format_snapshot_reconciliation_explain,
+        _format_strategy_match_line,
+        _format_top_factor_weights,
+        _top_failure_dimension_items,
+    )
+
+    match_line = _format_strategy_match_line({"name": "demo", "score": float("nan"), "category": "value"})
+    assert match_line.startswith(" 0.0 ") and "nan" not in match_line.lower()
+    assert _format_top_factor_weights({"a": float("nan"), "b": True, "c": 0.4}) == "c:0.40"
+    assert _format_top_factor_weights({"a": float("inf")}) == "-"
+
+    assert _format_partial_benchmark({"evaluated_pick_count": True, "benchmark_pick_count": float("nan")}) == ""
+    assert _fmt_pct(float("nan")) == "-"
+    assert _fmt_pct(True) == "-"  # type: ignore[arg-type]
+    assert _fmt_optional_float(float("inf")) == "-"
+
+    dims = _top_failure_dimension_items({
+        "bad": {"failure_count": True, "worst_return_pct": float("nan"), "average_return_pct": -1.0},
+        "real": {"failure_count": 2, "worst_return_pct": -5.5, "average_return_pct": -3.0},
+    })
+    assert dims[0].startswith("real:n=2")
+
+    fail_lines = _format_failure_review_explain({
+        "summary": {"total_picks": 1, "failure_count": 1, "failure_rate_pct": 100.0},
+        "failure_samples": [{"run_id": "r1", "strategy": "s1", "rank": 1, "code": "000001", "return_pct": float("nan"), "status": "ok", "failure_reasons": []}],
+    })
+    assert any("000001" in ln and "nan" not in ln.lower() for ln in fail_lines)
+
+    recon_lines = _format_snapshot_reconciliation_explain({
+        "summary": {"source_count": 1, "ok_source_count": 1},
+        "sources": [{"source": "akshare", "status": "ok", "rows": 10, "overlap_with_baseline_ratio": float("inf")}],
+    })
+    assert any("akshare" in ln and "inf" not in ln.lower() for ln in recon_lines)
+
+    reg = types.SimpleNamespace(
+        trade_date="2026-11-26",
+        regime_stage="startup",
+        regime_stage_label="启动",
+        advance_ratio_pct=float("nan"),
+        non_st_limit_up_count=True,
+        non_st_broken_board_count=float("nan"),
+        seal_rate_pct=float("inf"),
+        non_st_limit_down_count=False,
+        max_consecutive_limit_up=float("nan"),
+        prev_limit_up_avg_return_pct=float("-inf"),
+        total_amount_yi=float("nan"),
+        consecutive_board_ladder={},
+        regime_reasons=["ok"],
+        usage_policy="normal",
+    )
+    mkt_out = _format_market_stats_explain([reg])
+    assert "2026-11-26" in mkt_out and "nan" not in mkt_out.lower() and "inf" not in mkt_out.lower()
+
+    sig = types.SimpleNamespace(
+        code="000001",
+        name="平安",
+        industry="银行",
+        change_pct=float("nan"),
+        proxy_amount=float("inf"),
+        overhead_supply_10pct=float("nan"),
+        observe_date="",
+        observe_lag_days=0,
+    )
+    scan = types.SimpleNamespace(
+        trade_date="2026-11-26",
+        universe_count=100,
+        market_regime=reg,
+        usage_policy="normal",
+        patterns_evaluated=["box_breakout"],
+        signals_by_pattern={"box_breakout": [sig]},
+    )
+    pat_out = _format_pattern_scan_explain(scan, limit=True)  # type: ignore[arg-type]
+    assert "000001" in pat_out and "nan" not in pat_out.lower() and "inf" not in pat_out.lower()
+
+
+def test_cli_guards_csv_windows_env_files_and_malformed_explain_payloads(monkeypatch):
+    import os
+    import types
+    import pytest
+    from alphasift.cli import (
+        _apply_env_file_args,
+        _format_audit_explain,
+        _format_daily_report_explain,
+        _format_market_stats_explain,
+        _format_radar_doctor_explain,
+        _industry_cache_history_records,
+        _parse_daily_required,
+        _parse_window_list,
+        _split_csv_args,
+    )
+
+    assert _parse_daily_required(" TRUE ") is True
+    assert _parse_daily_required("False") is False
+    assert _parse_daily_required(True) is True
+    assert _parse_daily_required(None) is None  # type: ignore[arg-type]
+
+    assert _split_csv_args("us, hk, us") == ["us", "hk"]  # type: ignore[arg-type]
+    assert _split_csv_args(["cn, us", "", "cn"]) == ["cn", "us"]
+    assert _split_csv_args(True) is None  # type: ignore[arg-type]
+
+    assert _parse_window_list("10, 5, 10") == [5, 10]
+    with pytest.raises(ValueError):
+        _parse_window_list(True)
+    with pytest.raises(ValueError, match="Invalid --window"):
+        _parse_window_list("1_0")
+
+    monkeypatch.delenv("ALPHASIFT_ENV_FILES", raising=False)
+    _apply_env_file_args("first.env")  # type: ignore[arg-type]
+    _apply_env_file_args(["first.env", " ", "second.env"])
+    assert os.environ["ALPHASIFT_ENV_FILES"] == f"first.env{os.pathsep}second.env"
+
+    assert _industry_cache_history_records({"000001": "bad"}, generated_at="2026-11-30") == []  # type: ignore[dict-item]
+
+    reg_malformed = types.SimpleNamespace(
+        trade_date="2026-11-30",
+        regime_stage="startup",
+        regime_stage_label="启动",
+        advance_ratio_pct=55.0,
+        non_st_limit_up_count=40,
+        non_st_broken_board_count=5,
+        seal_rate_pct=88.0,
+        non_st_limit_down_count=1,
+        max_consecutive_limit_up=4,
+        prev_limit_up_avg_return_pct=2.1,
+        total_amount_yi=12000.0,
+        consecutive_board_ladder=None,
+        regime_reasons="healthy breadth",
+        usage_policy="normal",
+    )
+    stats_out = _format_market_stats_explain([reg_malformed])
+    assert "ladder=无 reasons=healthy breadth" in stats_out
+
+    radar_out = _format_radar_doctor_explain({
+        "status": "ok",
+        "pack": "bad",
+        "notify": {"configured_channels": "feishu"},
+        "recommendations": "check daily pack",
+    })
+    assert "recommendation: check daily pack" in radar_out
+
+    report_out = _format_daily_report_explain({
+        "im_card_markdown": None,
+        "push": {"status": "ok", "sent": 1, "skipped": "err", "errors": "boom"},
+    })
+    assert "skipped=0 errors=0" in report_out
+
+    audit_out = _format_audit_explain({
+        "project": "alphasift",
+        "strategy_count": 0,
+        "profile_coverage": {"scoring_profile": "bad"},
+        "strengths": ["not_a_dict"],
+        "project_gaps": "not_a_list",
+        "next_priorities": ["step1"],
+    })
+    assert "scoring_profile:0/0" in audit_out
+    assert "- step1" in audit_out
+

@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from collections.abc import Callable
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -15,7 +16,9 @@ import time
 import pandas as pd
 import requests
 
+from alphasift.markets import has_foreign_yahoo_suffix
 from alphasift.source_guard import call_with_timeout, parse_source_timeout_seconds
+from alphasift.jsonutil import atomic_write_strict_json, finite_float, safe_int
 
 _DAILY_FEATURE_DEFAULTS = {
     "daily_data_points": pd.NA,
@@ -66,29 +69,37 @@ def enrich_daily_features(
     cache_dir: str | Path | None = None,
     cache_ttl_seconds: float | None = None,
     max_workers: int | None = None,
+    cache_min_last_date: date | None = None,
+    cache_policy: Callable[[], dict[str, object]] | None = None,
 ) -> pd.DataFrame:
     """Attach daily technical features to the first ``max_rows`` candidates.
 
     This intentionally runs after broad snapshot filtering; it is not a full
     market historical-data pass.
     """
-    if df.empty or max_rows <= 0:
+    if df is None:
+        return pd.DataFrame()
+    effective_max_rows = 0 if isinstance(max_rows, bool) else max(safe_int(max_rows, default=0), 0)
+    if df.empty or effective_max_rows <= 0:
         return df.copy()
 
     result = df.copy()
+    safe_dir = _safe_cache_dir(cache_dir)
     daily_errors: list[str] = []
     daily_source_counts: dict[str, int] = {}
     daily_quality_flag_counts: dict[str, int] = {}
     daily_source_order_notes: list[str] = []
     daily_source_health: dict[str, object] = {}
     success_count = 0
-    selected_index = list(result.index[:max_rows])
+    selected_index = list(result.index[:effective_max_rows])
     fetch_requests: list[tuple[object, str]] = []
     for idx in selected_index:
-        raw_code = str(result.at[idx, "code"] if "code" in result.columns else "").strip()
-        if not raw_code:
+        raw_val = result.at[idx, "code"] if "code" in result.columns else ""
+        if isinstance(raw_val, pd.Series):
+            raw_val = next((elem for elem in raw_val.tolist() if _normalize_daily_code(elem)), "")
+        code = _normalize_daily_code(raw_val)
+        if not code:
             continue
-        code = raw_code.zfill(6) if raw_code.isdigit() else raw_code
         fetch_requests.append((idx, code))
 
     def fetch_one(request: tuple[object, str]) -> tuple[object, dict[str, object], str | None, dict[str, object]]:
@@ -99,8 +110,16 @@ def enrich_daily_features(
                 lookback_days=lookback_days,
                 source=source,
                 retries=fetch_retries,
-                cache_dir=cache_dir,
-                cache_ttl_seconds=cache_ttl_seconds,
+                **(
+                    # Re-evaluated per fetch: a batch can run across the open.
+                    cache_policy()
+                    if cache_policy is not None
+                    else {
+                        "cache_dir": safe_dir,
+                        "cache_ttl_seconds": cache_ttl_seconds,
+                        "cache_min_last_date": cache_min_last_date,
+                    }
+                ),
             )
             features = compute_daily_features(hist)
             features["daily_source"] = str(hist.attrs.get("daily_source", ""))
@@ -145,7 +164,7 @@ def enrich_daily_features(
             if isinstance(source_health, dict):
                 daily_source_health.update(source_health)
         for key, value in features.items():
-            result.at[idx, key] = value
+            result.loc[idx, key] = value  # .at cannot add columns in pandas 4
 
     result.attrs["daily_errors"] = daily_errors
     result.attrs["daily_success_count"] = success_count
@@ -164,8 +183,15 @@ def fetch_daily_history(
     retries: int = 2,
     cache_dir: str | Path | None = None,
     cache_ttl_seconds: float | None = None,
+    cache_min_last_date: date | None = None,
+    cache_write: bool = True,
 ) -> pd.DataFrame:
     """Fetch daily history for one stock code.
+
+    ``cache_min_last_date`` rejects a fresh cache entry whose last bar is
+    older than that session (e.g. fetched before the vendor published it).
+    ``cache_write=False`` still allows the flagged stale fallback when every
+    source fails, but never stores the result (e.g. a partial-day bar).
 
     ``source`` accepts ``tencent``, ``sina``, ``akshare``, ``baostock``, ``tushare``,
     ``yfinance`` or ``auto``. ``auto`` prefers Tushare when a token is
@@ -176,7 +202,7 @@ def fetch_daily_history(
     an A-share code.
     """
     normalized_code = _normalize_daily_code(code)
-    normalized_lookback_days = int(lookback_days)
+    normalized_lookback_days = max(safe_int(lookback_days, default=120), 1)
     src = _normalize_daily_source(source)
     if src == "auto":
         sources: tuple[str, ...] = (
@@ -191,19 +217,20 @@ def fetch_daily_history(
     else:
         raise ValueError(f"Unsupported daily source: {source}")
 
+    resolved_cache_dir = _safe_cache_dir(cache_dir)
     cache_path = None
-    if cache_dir is not None:
+    if resolved_cache_dir is not None:
         cache_path = _daily_history_cache_path(
-            cache_dir,
+            resolved_cache_dir,
             code=normalized_code,
             source=src,
             lookback_days=normalized_lookback_days,
         )
         cached = _read_daily_history_cache(cache_path, ttl_seconds=cache_ttl_seconds)
-        if cached is not None:
+        if cached is not None and _history_reaches(cached, cache_min_last_date):
             return cached
 
-    attempts = max(int(retries), 0) + 1
+    attempts = max(safe_int(retries, default=2), 0) + 1
     errors: list[str] = []
     for current in sources:
         disabled_reason = _source_disabled_reason(current)
@@ -259,7 +286,10 @@ def fetch_daily_history(
                 result.attrs["daily_source_order_notes"] = list(source_order_notes)
                 result.attrs["source_errors"] = list(errors)
                 result.attrs["daily_source_health"] = _daily_source_health_snapshot(sources)
-                if cache_path is not None:
+                # When the bars were captured: evaluation must not treat a
+                # mid-session bar as that session's close.
+                result.attrs["fetched_at"] = datetime.now(timezone.utc).isoformat()
+                if cache_path is not None and cache_write:
                     _write_daily_history_cache(
                         cache_path,
                         result,
@@ -296,25 +326,57 @@ def fetch_daily_history(
 
 
 def _normalize_daily_code(value: object) -> str:
-    text = "" if value is None else str(value).strip()
-    if not text or text.lower() in {"nan", "none", "<na>"}:
+    if value is None or isinstance(value, bool):
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "<na>", "nat", "null"}:
         return ""
     if text.endswith(".0") and text[:-2].isdigit():
         text = text[:-2]
     if text.isdigit():
         return text.zfill(6)[-6:]
+    if has_foreign_yahoo_suffix(text):
+        return text.upper()
     digits = "".join(ch for ch in text if ch.isdigit())
     return digits.zfill(6)[-6:] if digits else text
 
 
-def _normalize_daily_source(source: str | None) -> str:
-    return (source or "akshare").strip().lower()
+def _normalize_daily_source(source: object) -> str:
+    if source is None or isinstance(source, bool):
+        return "akshare"
+    if not isinstance(source, str):
+        return str(source).strip().lower() or "akshare"
+    return source.strip().lower() or "akshare"
+
+
+def _safe_cache_dir(cache_dir: object) -> Path | None:
+    if cache_dir is None or isinstance(cache_dir, bool):
+        return None
+    if isinstance(cache_dir, Path):
+        return cache_dir if cache_dir.parts else None
+    if isinstance(cache_dir, str):
+        cleaned = cache_dir.strip()
+        if not cleaned:
+            return None
+        path = Path(cleaned)
+        return path if path.parts else None
+    return None
+
+
+def _non_negative_float(value: object, default: float = 0.0) -> float:
+    parsed = finite_float(value)
+    return max(parsed, 0.0) if parsed is not None else default
 
 
 def _normalize_max_workers(value: int | None) -> int:
-    if value is None:
+    if value is None or isinstance(value, bool) or finite_float(value) is None:
         return _DAILY_ENRICH_MAX_WORKERS
-    return max(1, int(value))
+    return max(1, safe_int(value, default=_DAILY_ENRICH_MAX_WORKERS))
 
 
 def _call_daily_wrapper(fetcher, source: str, *args, **kwargs) -> pd.DataFrame:
@@ -343,9 +405,9 @@ def _rank_daily_sources_by_health(sources: tuple[str, ...]) -> tuple[tuple[str, 
 
     def rank_key(source: str) -> tuple[int, float, int]:
         state = health.get(source, {})
-        disabled_until = float(state.get("disabled_until", 0.0))
+        disabled_until = _non_negative_float(state.get("disabled_until", 0.0))
         disabled = disabled_until > now
-        failures = float(state.get("failures", 0.0))
+        failures = _non_negative_float(state.get("failures", 0.0))
         return (1 if disabled else 0, failures, default_rank[source])
 
     ranked = tuple(sorted(sources, key=rank_key))
@@ -360,9 +422,9 @@ def _source_disabled_reason(source: str) -> str | None:
         state = _SOURCE_HEALTH.get(source)
         if not state:
             return None
-        disabled_until = float(state.get("disabled_until", 0.0))
+        disabled_until = _non_negative_float(state.get("disabled_until", 0.0))
         if disabled_until <= now:
-            if disabled_until:
+            if state.get("disabled_until"):
                 state["disabled_until"] = 0.0
             return None
         return f"temporarily disabled for {disabled_until - now:.1f}s after repeated failures"
@@ -371,24 +433,28 @@ def _source_disabled_reason(source: str) -> str | None:
 def _record_source_success(source: str, *, rows: int | None = None) -> None:
     with _SOURCE_HEALTH_LOCK:
         state = _SOURCE_HEALTH.setdefault(source, {"failures": 0.0, "disabled_until": 0.0})
-        successes = float(state.get("successes", 0.0)) + 1.0
+        successes = _non_negative_float(state.get("successes", 0.0)) + 1.0
         state["successes"] = successes
         state["failures"] = 0.0
         state["disabled_until"] = 0.0
         state["last_success_at"] = time.time()
-        if rows is not None:
-            state["last_rows"] = float(rows)
-            previous_avg = float(state.get("avg_rows", rows))
-            state["avg_rows"] = previous_avg + (float(rows) - previous_avg) / successes
+        parsed_rows = finite_float(rows)
+        if parsed_rows is not None and parsed_rows >= 0:
+            state["last_rows"] = parsed_rows
+            prev_avg = finite_float(state.get("avg_rows"))
+            if prev_avg is None or prev_avg < 0:
+                state["avg_rows"] = parsed_rows
+            else:
+                state["avg_rows"] = prev_avg + (parsed_rows - prev_avg) / successes
 
 
 def _record_source_failure(source: str, error: object | None = None) -> None:
     now = time.monotonic()
     with _SOURCE_HEALTH_LOCK:
         state = _SOURCE_HEALTH.setdefault(source, {"failures": 0.0, "disabled_until": 0.0})
-        failures = float(state.get("failures", 0.0)) + 1.0
+        failures = _non_negative_float(state.get("failures", 0.0)) + 1.0
         state["failures"] = failures
-        state["total_failures"] = float(state.get("total_failures", 0.0)) + 1.0
+        state["total_failures"] = _non_negative_float(state.get("total_failures", 0.0)) + 1.0
         state["last_failure_at"] = time.time()
         if error is not None:
             state["last_error"] = " ".join(str(error).split())
@@ -407,18 +473,18 @@ def _daily_source_health_snapshot(sources: tuple[str, ...]) -> dict[str, dict[st
     with _SOURCE_HEALTH_LOCK:
         for source in sources:
             state = dict(_SOURCE_HEALTH.get(source, {}))
-            disabled_until = float(state.get("disabled_until", 0.0))
+            disabled_until = _non_negative_float(state.get("disabled_until", 0.0))
             cooldown_remaining = max(disabled_until - now, 0.0)
             snapshot[source] = {
-                "successes": float(state.get("successes", 0.0)),
-                "failures": float(state.get("failures", 0.0)),
-                "total_failures": float(state.get("total_failures", 0.0)),
-                "last_rows": float(state.get("last_rows", 0.0)),
-                "avg_rows": float(state.get("avg_rows", 0.0)),
+                "successes": _non_negative_float(state.get("successes", 0.0)),
+                "failures": _non_negative_float(state.get("failures", 0.0)),
+                "total_failures": _non_negative_float(state.get("total_failures", 0.0)),
+                "last_rows": _non_negative_float(state.get("last_rows", 0.0)),
+                "avg_rows": _non_negative_float(state.get("avg_rows", 0.0)),
                 "disabled": disabled_until > now,
                 "cooldown_remaining_seconds": round(cooldown_remaining, 4),
-                "last_success_at": float(state.get("last_success_at", 0.0)),
-                "last_failure_at": float(state.get("last_failure_at", 0.0)),
+                "last_success_at": _non_negative_float(state.get("last_success_at", 0.0)),
+                "last_failure_at": _non_negative_float(state.get("last_failure_at", 0.0)),
                 "last_error": str(state.get("last_error", "")),
             }
     return snapshot
@@ -431,11 +497,23 @@ def _daily_history_cache_path(
     source: str,
     lookback_days: int,
 ) -> Path:
-    key = f"{code}|{source}|{int(lookback_days)}"
+    lookback_val = max(safe_int(lookback_days, default=120), 1)
+    key = f"{code}|{source}|{lookback_val}"
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     safe_source = "".join(ch if ch.isalnum() else "-" for ch in source).strip("-") or "source"
     safe_code = "".join(ch if ch.isalnum() else "-" for ch in code).strip("-") or "code"
-    return Path(cache_dir) / f"{safe_code}_{safe_source}_{int(lookback_days)}_{digest}.json"
+    return Path(cache_dir) / f"{safe_code}_{safe_source}_{lookback_val}_{digest}.json"
+
+
+def _history_reaches(df: pd.DataFrame, min_last_date: date | None) -> bool:
+    if min_last_date is None:
+        return True
+    try:
+        normalized = _normalize_daily_history(df)
+        dates = pd.to_datetime(normalized["date"], errors="coerce").dropna()
+    except Exception:  # noqa: BLE001 - an unreadable cache is just a miss
+        return False
+    return not dates.empty and dates.max().date() >= min_last_date
 
 
 def _read_daily_history_cache(
@@ -446,17 +524,18 @@ def _read_daily_history_cache(
 ) -> pd.DataFrame | None:
     try:
         stat = path.stat()
-    except FileNotFoundError:
+    except OSError:
         return None
 
-    ttl = _DAILY_HISTORY_CACHE_TTL_SECONDS if ttl_seconds is None else float(ttl_seconds)
+    parsed_ttl = finite_float(ttl_seconds)
+    ttl = _DAILY_HISTORY_CACHE_TTL_SECONDS if parsed_ttl is None else parsed_ttl
     is_stale = ttl <= 0 or time.time() - stat.st_mtime > ttl
     if is_stale and not allow_stale:
         return None
 
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-        if payload.get("version") != _DAILY_HISTORY_CACHE_VERSION:
+        if not isinstance(payload, dict) or payload.get("version") != _DAILY_HISTORY_CACHE_VERSION:
             return None
         frame = payload.get("frame")
         if not isinstance(frame, dict):
@@ -473,6 +552,7 @@ def _read_daily_history_cache(
                     df.attrs[key] = metadata[key]
         if is_stale:
             df.attrs["daily_stale"] = True
+        df.attrs["fetched_at"] = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
         return df
     except Exception:
         return None
@@ -506,9 +586,7 @@ def _write_daily_history_cache(
             "created_at": datetime.now().isoformat(),
             "frame": json.loads(df.to_json(orient="split", date_format="iso", force_ascii=False)),
         }
-        tmp_path = path.with_name(f".{path.name}.{time.time_ns()}.tmp")
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        tmp_path.replace(path)
+        atomic_write_strict_json(path, payload, indent=None)
     except Exception:
         return
 
@@ -541,7 +619,7 @@ def _fetch_daily_tencent(code: str, *, lookback_days: int) -> pd.DataFrame:
     the common daily schema stable.
     """
     symbol = _to_tencent_code(code)
-    count = max(int(lookback_days), 30)
+    count = max(safe_int(lookback_days, default=120), 30)
     response = requests.get(
         "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
         params={"param": f"{symbol},day,,,{count},qfq"},
@@ -594,7 +672,7 @@ def _fetch_daily_sina(code: str, *, lookback_days: int) -> pd.DataFrame:
     sources that are more prone to dependency/API drift.
     """
     symbol = _to_tencent_code(code)
-    count = max(int(lookback_days), 30)
+    count = max(safe_int(lookback_days, default=120), 30)
     response = requests.get(
         "https://quotes.sina.cn/cn/api/openapi.php/CN_MarketDataService.getKLineData",
         params={"symbol": symbol, "scale": 240, "ma": "no", "datalen": count},
@@ -603,7 +681,8 @@ def _fetch_daily_sina(code: str, *, lookback_days: int) -> pd.DataFrame:
     )
     response.raise_for_status()
     payload = response.json()
-    data = payload.get("result", {}).get("data") if isinstance(payload, dict) else None
+    res_obj = payload.get("result") if isinstance(payload, dict) else None
+    data = res_obj.get("data") if isinstance(res_obj, dict) else None
     if not isinstance(data, list) or not data:
         raise RuntimeError(f"sina daily history empty for {code}")
 
@@ -820,6 +899,9 @@ def _fetch_daily_baostock(code: str, *, lookback_days: int) -> pd.DataFrame:
 
 
 def _to_baostock_code(code: str) -> str:
+    text = str(code).strip().lower()
+    if len(text) == 8 and text[:2] in {"sh", "sz", "bj"} and text[2:].isdigit():
+        return f"{text[:2]}.{text[2:]}"
     raw = str(code).strip().zfill(6)
     if raw.startswith(("6", "9", "5")):
         return f"sh.{raw}"
@@ -827,6 +909,9 @@ def _to_baostock_code(code: str) -> str:
 
 
 def _to_tushare_code(code: str) -> str:
+    text = str(code).strip().lower()
+    if len(text) == 8 and text[:2] in {"sh", "sz", "bj"} and text[2:].isdigit():
+        return f"{text[2:]}.{text[:2].upper()}"
     raw = str(code).strip().zfill(6)
     if raw.startswith(("4", "8", "920")):
         return f"{raw}.BJ"
@@ -836,6 +921,11 @@ def _to_tushare_code(code: str) -> str:
 
 
 def _to_tencent_code(code: str) -> str:
+    text = str(code).strip().lower()
+    # Already-prefixed symbols (e.g. the sh000300 index) pass through; a bare
+    # 000300 would otherwise be routed to Shenzhen.
+    if len(text) == 8 and text[:2] in {"sh", "sz", "bj"} and text[2:].isdigit():
+        return text
     raw = str(code).strip().zfill(6)
     if raw.startswith(("4", "8", "920")):
         return f"bj{raw}"
@@ -890,7 +980,7 @@ def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
 
     return {
         "daily_data_points": int(len(close)),
-        "change_60d": None if change_60d is None else round(float(change_60d), 4),
+        "change_60d": _round_or_none(change_60d),
         "ma5": last_ma5,
         "ma20": last_ma20,
         "ma60": last_ma60,
@@ -898,14 +988,24 @@ def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
         "price_above_ma20": price_above_ma20,
         "macd_status": macd_status,
         "rsi_status": rsi_status,
-        "rsi14": None if rsi_value is None else round(float(rsi_value), 4),
-        "signal_score": round(float(signal_score), 4),
+        "rsi14": _round_or_none(rsi_value),
+        "signal_score": _round_or_none(signal_score),
         **shape,
         **quality,
     }
 
 
+def _clean_numeric_series(series: pd.Series) -> pd.Series:
+    return (
+        pd.to_numeric(series, errors="coerce")
+        .replace([float("inf"), float("-inf")], float("nan"))
+        .dropna()
+    )
+
+
 def _normalize_daily_history(hist: pd.DataFrame) -> pd.DataFrame:
+    if hist is None or not isinstance(hist, pd.DataFrame) or hist.empty:
+        raise RuntimeError("daily history is empty")
     rename_map = {
         "日期": "date",
         "收盘": "close",
@@ -916,13 +1016,18 @@ def _normalize_daily_history(hist: pd.DataFrame) -> pd.DataFrame:
         "成交额": "amount",
     }
     df = hist.rename(columns=rename_map).copy()
+    if df.columns.has_duplicates:
+        df = df.loc[:, ~df.columns.duplicated(keep="first")].copy()
     if "date" in df.columns:
-        df = df.sort_values("date")
+        sort_key = df["date"].map(lambda val: "" if pd.isna(val) else str(val))
+        df = df.assign(_daily_sort_date=sort_key).sort_values("_daily_sort_date").drop(columns=["_daily_sort_date"])
     if "close" not in df.columns:
         raise RuntimeError("daily history has no close column")
     for col in ("open", "high", "low", "close", "volume"):
         if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+            df[col] = pd.to_numeric(df[col], errors="coerce").replace(
+                [float("inf"), float("-inf")], float("nan")
+            )
     df = df.dropna(subset=["close"]).copy()
     for col in ("open", "high", "low"):
         if col not in df.columns:
@@ -1038,7 +1143,7 @@ def _compute_shape_features(
 
 
 def _series_max(series: pd.Series) -> float | None:
-    values = pd.to_numeric(series, errors="coerce").dropna()
+    values = _clean_numeric_series(series)
     if values.empty:
         return None
     return float(values.max())
@@ -1047,8 +1152,8 @@ def _series_max(series: pd.Series) -> float | None:
 def _range_pct(df: pd.DataFrame) -> float | None:
     if "high" not in df.columns or "low" not in df.columns:
         return None
-    high = pd.to_numeric(df["high"], errors="coerce").dropna()
-    low = pd.to_numeric(df["low"], errors="coerce").dropna()
+    high = _clean_numeric_series(df["high"])
+    low = _clean_numeric_series(df["low"])
     if high.empty or low.empty:
         return None
     low_min = float(low.min())
@@ -1060,7 +1165,7 @@ def _range_pct(df: pd.DataFrame) -> float | None:
 def _volume_ratio_20d(df: pd.DataFrame) -> float | None:
     if "volume" not in df.columns:
         return None
-    volume = pd.to_numeric(df["volume"], errors="coerce")
+    volume = pd.to_numeric(df["volume"], errors="coerce").replace([float("inf"), float("-inf")], float("nan"))
     if len(volume) < 2 or pd.isna(volume.iloc[-1]):
         return None
     previous = volume.iloc[:-1].tail(20).dropna()
@@ -1073,15 +1178,17 @@ def _volume_ratio_20d(df: pd.DataFrame) -> float | None:
 
 
 def _volatility_20d_pct(close: pd.Series) -> float | None:
-    values = pd.to_numeric(close, errors="coerce").dropna()
-    returns = values.pct_change().dropna()
+    values = _clean_numeric_series(close)
+    values = values[values > 0]
+    returns = values.pct_change().replace([float("inf"), float("-inf")], float("nan")).dropna()
     if len(returns) < 2:
         return None
     return float(returns.std()) * (252 ** 0.5) * 100
 
 
 def _max_drawdown_pct(close: pd.Series) -> float | None:
-    values = pd.to_numeric(close, errors="coerce").dropna()
+    values = _clean_numeric_series(close)
+    values = values[values > 0]
     if values.empty:
         return None
     running_high = values.cummax()
@@ -1092,9 +1199,9 @@ def _max_drawdown_pct(close: pd.Series) -> float | None:
 def _atr_20_pct(df: pd.DataFrame) -> float | None:
     if not {"high", "low", "close"}.issubset(df.columns):
         return None
-    high = pd.to_numeric(df["high"], errors="coerce")
-    low = pd.to_numeric(df["low"], errors="coerce")
-    close = pd.to_numeric(df["close"], errors="coerce")
+    high = pd.to_numeric(df["high"], errors="coerce").replace([float("inf"), float("-inf")], float("nan"))
+    low = pd.to_numeric(df["low"], errors="coerce").replace([float("inf"), float("-inf")], float("nan"))
+    close = pd.to_numeric(df["close"], errors="coerce").replace([float("inf"), float("-inf")], float("nan"))
     previous_close = close.shift(1)
     true_range = pd.concat([
         high - low,
@@ -1123,17 +1230,16 @@ def _consolidation_days(previous: pd.DataFrame, *, max_range_pct: float = 12.0) 
 
 
 def _body_pct(row: pd.Series) -> float | None:
-    open_price = row.get("open")
-    close_price = row.get("close")
-    if pd.isna(open_price) or pd.isna(close_price) or float(open_price) <= 0:
+    open_price = finite_float(row.get("open"))
+    close_price = finite_float(row.get("close"))
+    if open_price is None or close_price is None or open_price <= 0:
         return None
-    return (float(close_price) / float(open_price) - 1.0) * 100
+    return (close_price / open_price - 1.0) * 100
 
 
-def _round_or_none(value: float | None) -> float | None:
-    if value is None or pd.isna(value):
-        return None
-    return round(float(value), 4)
+def _round_or_none(value: object) -> float | None:
+    parsed = finite_float(value)
+    return round(parsed, 4) if parsed is not None else None
 
 
 def _compute_macd_status(close: pd.Series) -> str:
@@ -1208,10 +1314,9 @@ def _compute_signal_score(
 
 
 def _last_float(series: pd.Series) -> float | None:
-    value = series.iloc[-1]
-    if pd.isna(value):
+    if series.empty:
         return None
-    return round(float(value), 4)
+    return _round_or_none(series.iloc[-1])
 
 
 def _is_true(value: bool) -> bool:

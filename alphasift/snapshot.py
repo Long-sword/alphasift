@@ -5,8 +5,9 @@ Fetches full-market real-time snapshots for screening.
 This is separate from single-stock realtime quotes.
 """
 
-import logging
 import json
+import logging
+import math
 import os
 import random
 import threading
@@ -19,7 +20,10 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from alphasift.markets import MarketSpec, get_market
+from alphasift.snapshot_yahoo import fetch_yahoo_snapshot
 from alphasift.source_guard import call_with_timeout, parse_source_timeout_seconds
+from alphasift.jsonutil import atomic_write_strict_json, finite_float, safe_int
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +34,55 @@ _EM_REQUEST_JITTER_SECONDS = 0.3
 _SOURCE_HEALTH_FAILURE_THRESHOLD = 3
 _SOURCE_HEALTH_COOLDOWN_SECONDS = 5 * 60
 _SNAPSHOT_CALL_TIMEOUT_SECONDS = 60.0
+_DIRECT_CONNECT_TIMEOUT_SECONDS = 5.0
 _EM_SESSION: requests.Session | None = None
 _EM_LAST_REQUEST_AT = 0.0
 _EM_LOCK = threading.Lock()
 _SOURCE_HEALTH: dict[str, dict[str, object]] = {}
 _SOURCE_HEALTH_LOCK = threading.Lock()
+
+
+def _safe_path(path_like: object) -> Path | None:
+    if path_like is None or isinstance(path_like, bool):
+        return None
+    if isinstance(path_like, Path):
+        return path_like if path_like.parts else None
+    if isinstance(path_like, str):
+        text = path_like.strip()
+        if not text:
+            return None
+        path = Path(text)
+        return path if path.parts else None
+    if isinstance(path_like, os.PathLike):
+        text = str(os.fspath(path_like)).strip()
+        if not text:
+            return None
+        path = Path(text)
+        return path if path.parts else None
+    return None
+
+
+def _normalize_str_list(value: object) -> list[str]:
+    if value is None or isinstance(value, bool):
+        return []
+    if isinstance(value, str):
+        raw_items: list[object] = [value]
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    else:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if item is None or isinstance(item, bool):
+            continue
+        text = item if isinstance(item, str) else str(item)
+        for part in text.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+    return result
 
 
 def fetch_cn_snapshot(source: str = "efinance") -> pd.DataFrame:
@@ -46,16 +94,17 @@ def fetch_cn_snapshot(source: str = "efinance") -> pd.DataFrame:
 
     Raises RuntimeError if the source is unavailable.
     """
-    if source == "sina":
+    clean_source = source.strip() if isinstance(source, str) else source
+    if clean_source == "sina":
         return _fetch_sina()
-    elif source == "efinance":
-        return _call_snapshot_wrapper(_fetch_efinance, source=source)
-    elif source == "akshare_em":
-        return _call_snapshot_wrapper(_fetch_akshare_em, source=source)
-    elif source == "em_datacenter":
+    elif clean_source == "efinance":
+        return _call_snapshot_wrapper(_fetch_efinance, source=clean_source)
+    elif clean_source == "akshare_em":
+        return _call_snapshot_wrapper(_fetch_akshare_em, source=clean_source)
+    elif clean_source == "em_datacenter":
         return _fetch_em_datacenter()
-    elif source == "tushare":
-        return _call_snapshot_wrapper(_fetch_tushare, source=source)
+    elif clean_source == "tushare":
+        return _call_snapshot_wrapper(_fetch_tushare, source=clean_source)
     else:
         raise ValueError(f"Unknown snapshot source: {source}")
 
@@ -67,42 +116,74 @@ def fetch_snapshot_with_fallback(
     fallback_snapshot_path: str | Path | None = None,
     fallback_max_age_hours: float | None = None,
     market: str = "cn",
+    source_health_path: str | Path | None = None,
 ) -> pd.DataFrame:
-    """Try live sources, optionally falling back to the last-good snapshot."""
-    if market == "us":
-        return _fetch_us_snapshot_with_fallback(required_columns)
+    """Try live sources, optionally falling back to the last-good snapshot.
+
+    When ``source_health_path`` is set, per-source outcomes are persisted there
+    so the next process tries recently healthy sources first. CLI runs are one
+    process each, so in-memory health alone never helps them.
+    """
+    spec = get_market(market)
+    required = _normalize_str_list(required_columns)
+    if not spec.cn_rules:
+        return _fetch_yahoo_market_snapshot(
+            spec,
+            required_columns=required,
+            fallback_snapshot_path=market_snapshot_cache_path(fallback_snapshot_path, spec.id),
+            fallback_max_age_hours=fallback_max_age_hours,
+        )
 
     errors = []
-    required = required_columns or []
-    for source in sources:
+    source_list = _normalize_str_list(sources)
+    persisted_health = _load_persisted_source_health(source_health_path)
+    touched: set[str] = set()
+    ordered_sources, order_notes = _order_sources_by_persisted_health(source_list, persisted_health)
+    for source in ordered_sources:
         disabled_reason = _source_disabled_reason(source)
         if disabled_reason:
             errors.append(f"{source}: {disabled_reason}")
             continue
+        started = time.monotonic()
         try:
             df = fetch_cn_snapshot(source)
             if not df.empty:
                 missing = _missing_required_columns(df, required)
                 if missing:
+                    # A strategy-specific capability gap, not an outage: do not
+                    # demote the source for strategies that don't need the column.
                     errors.append(
                         f"{source}: missing required columns {','.join(missing)}"
                     )
                     continue
                 df.attrs.setdefault("snapshot_source", source)
+                df.attrs["market"] = spec.id
                 df.attrs["source_errors"] = list(errors)
+                df.attrs["source_order_notes"] = list(order_notes)
                 df.attrs["fallback_used"] = False
                 df.attrs["stale"] = False
                 df.attrs["stale_age_hours"] = None
                 _write_last_good_snapshot(fallback_snapshot_path, df)
                 _record_source_success(source, rows=len(df))
+                _record_persisted_outcome(persisted_health, source, ok=True, started=started)
+                touched.add(source)
+                _save_persisted_source_health(source_health_path, persisted_health, touched)
                 logger.info("Snapshot fetched from %s: %d rows", source, len(df))
                 return df
             errors.append(f"{source}: returned empty data")
             _record_source_failure(source, "returned empty data")
+            _record_persisted_outcome(
+                persisted_health, source, ok=False, started=started, error="returned empty data",
+            )
+            touched.add(source)
         except Exception as e:
             errors.append(f"{source}: {e}")
             _record_source_failure(source, e)
+            _record_persisted_outcome(persisted_health, source, ok=False, started=started, error=e)
+            touched.add(source)
             logger.warning("Snapshot source %s failed: %s", source, e)
+
+    _save_persisted_source_health(source_health_path, persisted_health, touched)
 
     cached = _read_last_good_snapshot(
         fallback_snapshot_path,
@@ -111,21 +192,96 @@ def fetch_snapshot_with_fallback(
         max_age_hours=fallback_max_age_hours,
     )
     if cached is not None:
+        cached.attrs["market"] = spec.id
         return cached
 
     raise RuntimeError(f"All snapshot sources failed: {'; '.join(errors)}")
 
 
-def _fetch_us_snapshot_with_fallback(
-    required_columns: list[str] | None = None,
+def market_snapshot_cache_path(
+    fallback_snapshot_path: str | Path | None,
+    market: str,
+) -> Path | None:
+    """Per-market last-good cache; CN keeps the original file name."""
+    path = _safe_path(fallback_snapshot_path)
+    if path is None:
+        return None
+    if market == "cn":
+        return path
+    return path.with_name(f"snapshot.{market}.last_good.json")
+
+
+def _fetch_yahoo_market_snapshot(
+    spec: MarketSpec,
+    *,
+    required_columns: list[str],
+    fallback_snapshot_path: Path | None,
+    fallback_max_age_hours: float | None,
 ) -> pd.DataFrame:
-    """Fetch US equity snapshot via yfinance adapter."""
+    """Yahoo screener first; for US also the legacy per-ticker path.
+
+    ``ALPHASIFT_US_TICKERS`` keeps its meaning: an explicit US ticker list
+    goes straight to the legacy yfinance adapter.
+    """
+    attempts: list[tuple[str, object]] = []
+    if spec.id == "us" and os.getenv("ALPHASIFT_US_TICKERS", "").strip():
+        attempts.append(("yfinance_tickers", _fetch_us_legacy_snapshot))
+    else:
+        attempts.append(("yahoo_screener", lambda: fetch_yahoo_snapshot(spec.id)))
+        if spec.id == "us":
+            attempts.append(("yfinance_tickers", _fetch_us_legacy_snapshot))
+
+    errors: list[str] = []
+    for name, fetch in attempts:
+        try:
+            df = fetch()
+        except Exception as exc:  # noqa: BLE001 - fall through to next source / cache
+            errors.append(f"{name}: {exc}")
+            logger.warning("Snapshot source %s failed for market %s: %s", name, spec.id, exc)
+            continue
+        if df.empty:
+            errors.append(f"{name}: returned empty data")
+            continue
+        missing = _missing_required_columns(df, required_columns)
+        if missing:
+            errors.append(f"{name}: missing required columns {','.join(missing)}")
+            continue
+        df.attrs.setdefault("snapshot_source", name)
+        df.attrs["market"] = spec.id
+        df.attrs["currency"] = spec.currency
+        df.attrs["source_errors"] = [*errors, *df.attrs.get("source_errors", [])]
+        df.attrs["fallback_used"] = False
+        df.attrs["stale"] = False
+        df.attrs["stale_age_hours"] = None
+        if df.attrs.get("partial"):
+            # Some sectors failed: use the live rows, but keep the complete
+            # last-good cache instead of replacing it with a partial universe.
+            logger.warning("Snapshot for market %s is partial; last-good cache kept", spec.id)
+        else:
+            _write_last_good_snapshot(fallback_snapshot_path, df)
+        return df
+
+    cached = _read_last_good_snapshot(
+        fallback_snapshot_path,
+        required_columns=required_columns,
+        source_errors=errors,
+        max_age_hours=fallback_max_age_hours,
+    )
+    if cached is not None:
+        cached.attrs["market"] = spec.id
+        cached.attrs["currency"] = spec.currency
+        return cached
+    raise RuntimeError(f"All snapshot sources failed for market {spec.id}: {'; '.join(errors)}")
+
+
+def _fetch_us_legacy_snapshot() -> pd.DataFrame:
     from alphasift.snapshot_us import fetch_us_snapshot
 
-    df = fetch_us_snapshot()
-    missing = _missing_required_columns(df, required_columns or [])
-    if missing:
-        logger.warning("US snapshot missing columns: %s", ",".join(missing))
+    # An explicit ALPHASIFT_US_TICKERS list wins; "auto" would try the S&P 500
+    # scrape first and ignore it whenever Wikipedia is reachable.
+    universe = "env" if os.getenv("ALPHASIFT_US_TICKERS", "").strip() else "auto"
+    df = fetch_us_snapshot(universe_source=universe)
+    df.attrs["snapshot_source"] = "yfinance_tickers"
     return df
 
 
@@ -135,7 +291,11 @@ def _missing_required_columns(df: pd.DataFrame, required_columns: list[str]) -> 
         if col not in df.columns:
             missing.append(col)
             continue
-        if df[col].dropna().empty:
+        series = df[col]
+        if isinstance(series, pd.DataFrame):
+            if series.dropna(how="all").empty:
+                missing.append(col)
+        elif series.dropna().empty:
             missing.append(col)
     return missing
 
@@ -155,15 +315,47 @@ def _snapshot_call_timeout_seconds() -> float | None:
     )
 
 
+class _PageBudget:
+    """Cooperative wall-clock budget for paged direct-HTTP snapshot sources.
+
+    Wrapper sources run under ``call_with_timeout``; sina and em_datacenter
+    page through plain requests instead, so they check this before each page
+    and cap each request's read timeout by the remaining time.
+    """
+
+    def __init__(self, source: str, *, per_request_timeout: float):
+        self.source = source
+        self.per_request_timeout = per_request_timeout
+        self.budget = _snapshot_call_timeout_seconds()
+        self.started = time.monotonic()
+        self.pages = 0
+
+    def request_timeout(self) -> tuple[float, float]:
+        if self.budget is None:
+            return (_DIRECT_CONNECT_TIMEOUT_SECONDS, self.per_request_timeout)
+        remaining = self.budget - (time.monotonic() - self.started)
+        if remaining <= 0:
+            raise TimeoutError(
+                f"{self.source} exceeded {self.budget:.0f}s snapshot budget after {self.pages} pages"
+            )
+        read = max(min(self.per_request_timeout, remaining), 1.0)
+        return (min(_DIRECT_CONNECT_TIMEOUT_SECONDS, read), read)
+
+
+def _non_negative_float(value: object, default: float = 0.0) -> float:
+    parsed = finite_float(value)
+    return max(parsed, 0.0) if parsed is not None else default
+
+
 def _source_disabled_reason(source: str) -> str | None:
     now = time.monotonic()
     with _SOURCE_HEALTH_LOCK:
         state = _SOURCE_HEALTH.get(source)
         if not state:
             return None
-        disabled_until = float(state.get("disabled_until", 0.0))
+        disabled_until = _non_negative_float(state.get("disabled_until", 0.0))
         if disabled_until <= now:
-            if disabled_until:
+            if state.get("disabled_until"):
                 state["disabled_until"] = 0.0
             return None
         return f"temporarily disabled for {disabled_until - now:.1f}s after repeated failures"
@@ -172,29 +364,159 @@ def _source_disabled_reason(source: str) -> str | None:
 def _record_source_success(source: str, *, rows: int | None = None) -> None:
     with _SOURCE_HEALTH_LOCK:
         state = _SOURCE_HEALTH.setdefault(source, {"failures": 0.0, "disabled_until": 0.0})
-        successes = float(state.get("successes", 0.0)) + 1.0
+        successes = _non_negative_float(state.get("successes", 0.0)) + 1.0
         state["successes"] = successes
         state["failures"] = 0.0
         state["disabled_until"] = 0.0
         state["last_success_at"] = time.time()
-        if rows is not None:
-            state["last_rows"] = float(rows)
-            previous_avg = float(state.get("avg_rows", rows))
-            state["avg_rows"] = previous_avg + (float(rows) - previous_avg) / successes
+        parsed_rows = finite_float(rows)
+        if parsed_rows is not None and parsed_rows >= 0:
+            state["last_rows"] = parsed_rows
+            prev_avg = finite_float(state.get("avg_rows"))
+            if prev_avg is None or prev_avg < 0:
+                state["avg_rows"] = parsed_rows
+            else:
+                state["avg_rows"] = prev_avg + (parsed_rows - prev_avg) / successes
 
 
 def _record_source_failure(source: str, error: object | None = None) -> None:
     now = time.monotonic()
     with _SOURCE_HEALTH_LOCK:
         state = _SOURCE_HEALTH.setdefault(source, {"failures": 0.0, "disabled_until": 0.0})
-        failures = float(state.get("failures", 0.0)) + 1.0
+        failures = _non_negative_float(state.get("failures", 0.0)) + 1.0
         state["failures"] = failures
-        state["total_failures"] = float(state.get("total_failures", 0.0)) + 1.0
+        state["total_failures"] = _non_negative_float(state.get("total_failures", 0.0)) + 1.0
         state["last_failure_at"] = time.time()
         if error is not None:
             state["last_error"] = " ".join(str(error).split())
         if failures >= _SOURCE_HEALTH_FAILURE_THRESHOLD:
             state["disabled_until"] = now + _SOURCE_HEALTH_COOLDOWN_SECONDS
+
+
+_PERSISTED_HEALTH_VERSION = 1
+_PERSISTED_FAILURE_TTL_SECONDS = 36 * 60 * 60
+
+
+def _load_persisted_source_health(path: str | Path | None) -> dict[str, dict[str, object]]:
+    """Read persisted health, dropping malformed entries.
+
+    Health is advisory: a corrupt or hand-edited file must never block a run.
+    """
+    target = _safe_path(path)
+    if target is None:
+        return {}
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("version") != _PERSISTED_HEALTH_VERSION:
+        return {}
+    sources = payload.get("sources")
+    if not isinstance(sources, dict):
+        return {}
+    cleaned: dict[str, dict[str, object]] = {}
+    for name, raw in sources.items():
+        if not isinstance(raw, dict):
+            continue
+        entry: dict[str, object] = {
+            "last_success_at": _non_negative_float(raw.get("last_success_at", 0.0)),
+            "last_failure_at": _non_negative_float(raw.get("last_failure_at", 0.0)),
+            "consecutive_failures": max(safe_int(raw.get("consecutive_failures"), default=0), 0),
+        }
+        dur = finite_float(raw.get("last_duration_sec"))
+        if dur is not None and dur >= 0:
+            entry["last_duration_sec"] = dur
+        if raw.get("last_error"):
+            entry["last_error"] = str(raw["last_error"])[:300]
+        cleaned[str(name)] = entry
+    return cleaned
+
+
+def _save_persisted_source_health(
+    path: str | Path | None,
+    health: dict[str, dict[str, object]],
+    touched: set[str] | None = None,
+) -> None:
+    """Write health atomically, keeping other runs' updates for untouched sources."""
+    target = _safe_path(path)
+    if target is None:
+        return
+    merged = _load_persisted_source_health(target)
+    for name in (touched if touched is not None else health.keys()):
+        if name in health:
+            merged[name] = health[name]
+    try:
+        atomic_write_strict_json(
+            target,
+            {"version": _PERSISTED_HEALTH_VERSION, "sources": merged},
+            indent=2,
+        )
+    except OSError as exc:
+        logger.debug("Could not persist snapshot source health to %s: %s", target, exc)
+
+
+def _record_persisted_outcome(
+    health: dict[str, dict[str, object]],
+    source: str,
+    *,
+    ok: bool,
+    started: float,
+    error: object | None = None,
+) -> None:
+    state = health.setdefault(source, {})
+    now = time.time()
+    started_val = finite_float(started)
+    state["last_duration_sec"] = (
+        round(max(time.monotonic() - started_val, 0.0), 2)
+        if started_val is not None
+        else 0.0
+    )
+    if ok:
+        state["last_success_at"] = now
+        state["consecutive_failures"] = 0
+        state.pop("last_error", None)
+    else:
+        state["last_failure_at"] = now
+        state["consecutive_failures"] = max(safe_int(state.get("consecutive_failures"), default=0), 0) + 1
+        if error is not None:
+            state["last_error"] = " ".join(str(error).split())[:300]
+
+
+def _order_sources_by_persisted_health(
+    sources: list[str],
+    health: dict[str, dict[str, object]],
+    *,
+    now: float | None = None,
+) -> tuple[list[str], list[str]]:
+    """Move sources whose latest attempt failed recently behind the others.
+
+    Demoted sources are still tried, only later, so a recovered source comes
+    back automatically once its failure ages out of the TTL window.
+    """
+    if not health:
+        return list(sources), []
+    parsed_now = finite_float(now)
+    current = time.time() if parsed_now is None else parsed_now
+    healthy: list[str] = []
+    demoted: list[str] = []
+    for source in sources:
+        state = health.get(source) or {}
+        last_failure = _non_negative_float(state.get("last_failure_at", 0.0))
+        last_success = _non_negative_float(state.get("last_success_at", 0.0))
+        recently_failing = (
+            max(safe_int(state.get("consecutive_failures"), default=0), 0) > 0
+            and last_failure > last_success
+            and current - last_failure < _PERSISTED_FAILURE_TTL_SECONDS
+        )
+        (demoted if recently_failing else healthy).append(source)
+    if not demoted or not healthy:
+        return list(sources), []
+    ordered = healthy + demoted
+    note = (
+        "Snapshot source order adjusted by recent health: "
+        f"{','.join(ordered)} (recently failed: {','.join(demoted)})"
+    )
+    return ordered, [note]
 
 
 def snapshot_source_health_snapshot(
@@ -207,18 +529,18 @@ def snapshot_source_health_snapshot(
         snapshot: dict[str, dict[str, float | bool | str]] = {}
         for source in requested:
             state = dict(_SOURCE_HEALTH.get(source, {}))
-            disabled_until = float(state.get("disabled_until", 0.0))
+            disabled_until = _non_negative_float(state.get("disabled_until", 0.0))
             cooldown_remaining = max(disabled_until - now, 0.0)
             snapshot[source] = {
-                "successes": float(state.get("successes", 0.0)),
-                "failures": float(state.get("failures", 0.0)),
-                "total_failures": float(state.get("total_failures", 0.0)),
-                "last_rows": float(state.get("last_rows", 0.0)),
-                "avg_rows": float(state.get("avg_rows", 0.0)),
+                "successes": _non_negative_float(state.get("successes", 0.0)),
+                "failures": _non_negative_float(state.get("failures", 0.0)),
+                "total_failures": _non_negative_float(state.get("total_failures", 0.0)),
+                "last_rows": _non_negative_float(state.get("last_rows", 0.0)),
+                "avg_rows": _non_negative_float(state.get("avg_rows", 0.0)),
                 "disabled": disabled_until > now,
                 "cooldown_remaining_seconds": round(cooldown_remaining, 4),
-                "last_success_at": float(state.get("last_success_at", 0.0)),
-                "last_failure_at": float(state.get("last_failure_at", 0.0)),
+                "last_success_at": _non_negative_float(state.get("last_success_at", 0.0)),
+                "last_failure_at": _non_negative_float(state.get("last_failure_at", 0.0)),
                 "last_error": str(state.get("last_error", "")),
             }
     return snapshot
@@ -228,9 +550,9 @@ def _write_last_good_snapshot(
     path_like: str | Path | None,
     df: pd.DataFrame,
 ) -> None:
-    if path_like is None:
+    path = _safe_path(path_like)
+    if path is None:
         return
-    path = Path(path_like)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -245,9 +567,7 @@ def _write_last_good_snapshot(
                 df.to_json(orient="split", date_format="iso", force_ascii=False)
             ),
         }
-        tmp_path = path.with_name(f".{path.name}.{time.time_ns()}.tmp")
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        tmp_path.replace(path)
+        atomic_write_strict_json(path, payload, indent=None)
     except Exception as exc:  # noqa: BLE001 - live snapshot should remain usable.
         logger.warning("Failed to write last-good snapshot cache %s: %s", path, exc)
 
@@ -259,16 +579,18 @@ def _read_last_good_snapshot(
     source_errors: list[str],
     max_age_hours: float | None = None,
 ) -> pd.DataFrame | None:
-    if path_like is None:
+    path = _safe_path(path_like)
+    if path is None:
         return None
-    path = Path(path_like)
     try:
         stat = path.stat()
-    except FileNotFoundError:
+    except OSError:
         return None
 
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("malformed cache payload")
         if payload.get("version") != _SNAPSHOT_CACHE_VERSION:
             raise ValueError("unsupported cache version")
         frame = payload.get("frame")
@@ -282,14 +604,15 @@ def _read_last_good_snapshot(
             stat.st_mtime,
             created_at=str(payload.get("created_at", "")),
         )
-        if max_age_hours is not None and max_age_hours >= 0 and stale_age_hours > max_age_hours:
+        eff_max_age = finite_float(max_age_hours)
+        if eff_max_age is not None and eff_max_age >= 0 and stale_age_hours > eff_max_age:
             raise ValueError(
-                f"cache stale_age_hours={stale_age_hours:.4g} exceeds max_age_hours={max_age_hours:.4g}"
+                f"cache stale_age_hours={stale_age_hours:.4g} exceeds max_age_hours={eff_max_age:.4g}"
             )
         cached = pd.DataFrame(data, columns=columns)
         if cached.empty:
             raise ValueError("cached snapshot is empty")
-        missing = _missing_required_columns(cached, required_columns)
+        missing = _missing_required_columns(cached, _normalize_str_list(required_columns))
         if missing:
             raise ValueError(f"missing required columns {','.join(missing)}")
     except Exception as exc:  # noqa: BLE001 - invalid cache should not mask live errors.
@@ -365,7 +688,9 @@ def _fetch_sina() -> pd.DataFrame:
     page = 1
     page_size = 80
     all_items = []
+    budget = _PageBudget("sina", per_request_timeout=15.0)
     while True:
+        request_timeout = budget.request_timeout()
         resp = requests.get(
             url,
             params={
@@ -381,8 +706,9 @@ def _fetch_sina() -> pd.DataFrame:
                 "User-Agent": "Mozilla/5.0",
                 "Referer": "https://vip.stock.finance.sina.com.cn/mkt/",
             },
-            timeout=15,
+            timeout=request_timeout,
         )
+        budget.pages += 1
         resp.raise_for_status()
         items = resp.json()
         if not isinstance(items, list):
@@ -410,8 +736,11 @@ def _fetch_em_datacenter() -> pd.DataFrame:
     """
     url = "https://data.eastmoney.com/dataapi/xuangu/list"
     all_items = []
+    budget = _PageBudget("em_datacenter", per_request_timeout=30.0)
     page = 1
-    page_size = 500
+    # 2000 rows per page keeps a full A-share pull to ~3 throttled requests.
+    # The endpoint rejects much larger pages (6000 returned a non-JSON body).
+    page_size = 2000
 
     while True:
         params = {
@@ -420,9 +749,11 @@ def _fetch_em_datacenter() -> pd.DataFrame:
             "ps": str(page_size),
             "p": str(page),
             "sty": "SECUCODE,SECURITY_CODE,SECURITY_NAME_ABBR,NEW_PRICE,"
+                   "OPEN_PRICE,HIGH_PRICE,LOW_PRICE,PRE_CLOSE_PRICE,VOLUME,"
                    "CHANGE_RATE,VOLUME_RATIO,DEAL_AMOUNT,TURNOVERRATE,"
-                   "PE9,PBNEWMRQ,TOTAL_MARKET_CAP,CIRCULATION_MARKET_CAP",
-            "filter": '(MARKET+in+("上交所主板","深交所主板","深交所创业板","上交所科创板","北交所"))',
+                   "PE9,PBNEWMRQ,TOTAL_MARKET_CAP,FREE_CAP,INDUSTRY,"
+                   "MAX_TRADE_DATE",
+            "filter": '(MARKET+in+("上交所主板","深交所主板","深交所创业板","上交所科创板","北交所","北京证券交易所"))',
             "source": "SELECT_SECURITIES",
             "client": "WEB",
         }
@@ -431,17 +762,23 @@ def _fetch_em_datacenter() -> pd.DataFrame:
             "Referer": "https://data.eastmoney.com/xuangu/",
         }
 
-        resp = _eastmoney_get(url, params=params, headers=headers, timeout=30)
+        resp = _eastmoney_get(url, params=params, headers=headers, timeout=budget.request_timeout())
+        budget.pages += 1
         data = resp.json()
+        if not isinstance(data, dict):
+            raise RuntimeError("em_datacenter returned malformed payload")
 
         if not data.get("success"):
             raise RuntimeError(f"em_datacenter API error: {data.get('message', 'unknown')}")
 
-        items = data["result"]["data"]
+        raw_result = data.get("result")
+        result = raw_result if isinstance(raw_result, dict) else {}
+        raw_items = result.get("data")
+        items = raw_items if isinstance(raw_items, list) else []
         all_items.extend(items)
 
-        total_count = data["result"]["count"]
-        if page * page_size >= total_count:
+        total_count = max(safe_int(result.get("count"), default=0), 0)
+        if not items or page * page_size >= total_count:
             break
         page += 1
 
@@ -503,7 +840,13 @@ def _eastmoney_request_interval_seconds() -> float:
 
 def _float_env(name: str, default: float) -> float:
     value = os.getenv(name, "").strip()
-    return float(value) if value else float(default)
+    if not value:
+        return float(default)
+    try:
+        parsed = float(value)
+    except ValueError:
+        return float(default)
+    return parsed if math.isfinite(parsed) else float(default)
 
 
 def _fetch_tushare() -> pd.DataFrame:
@@ -620,6 +963,30 @@ def _prepare_tushare_snapshot(
     return _normalize(merged, source="tushare")
 
 
+def _extract_cn_quote_date(df: pd.DataFrame) -> str | None:
+    """Extract latest ISO trading date from common CN snapshot date columns."""
+    for col in ("trade_date", "date", "日期", "MAX_TRADE_DATE"):
+        if col not in df.columns:
+            continue
+        col_data = df[col]
+        if isinstance(col_data, pd.DataFrame):
+            col_data = col_data.iloc[:, 0]
+        dates: list[str] = []
+        for raw in col_data.dropna().astype(str):
+            token = raw.strip()
+            if len(token) == 8 and token.isdigit():
+                token = f"{token[:4]}-{token[4:6]}-{token[6:8]}"
+            else:
+                token = token[:10]
+            try:
+                dates.append(date.fromisoformat(token).isoformat())
+            except ValueError:
+                continue
+        if dates:
+            return max(dates)
+    return None
+
+
 def _normalize(df: pd.DataFrame, source: str) -> pd.DataFrame:
     """Normalize column names to a standard schema.
 
@@ -681,7 +1048,7 @@ def _normalize(df: pd.DataFrame, source: str) -> pd.DataFrame:
             "change_pct": ["CHANGE_RATE"],
             "amount": ["DEAL_AMOUNT"],
             "total_mv": ["TOTAL_MARKET_CAP"],
-            "circ_mv": ["CIRCULATION_MARKET_CAP"],
+            "circ_mv": ["FREE_CAP", "CIRCULATION_MARKET_CAP"],
             "pe_ratio": ["PE9"],
             "pb_ratio": ["PBNEWMRQ"],
             "volume_ratio": ["VOLUME_RATIO"],
@@ -709,21 +1076,26 @@ def _normalize(df: pd.DataFrame, source: str) -> pd.DataFrame:
         standard_cols = {}
 
     df = _rename_standard_columns(df, standard_cols)
+    if df.columns.has_duplicates:
+        df = df.loc[:, ~df.columns.duplicated(keep="first")].copy()
 
-    # Coerce numeric columns
+    # Coerce numeric columns and strip non-finite values so inf prices cannot pass > 0
     numeric_cols = [
         "price", "change_pct", "amount", "total_mv", "circ_mv",
         "pe_ratio", "pb_ratio", "volume_ratio", "turnover_rate",
     ]
     for col in numeric_cols:
         if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+            df[col] = pd.to_numeric(df[col], errors="coerce").replace([math.inf, -math.inf], math.nan)
 
     # Drop rows without a valid price
     if "price" in df.columns:
         df = df.dropna(subset=["price"])
         df = df[df["price"] > 0]
 
+    quote_date = _extract_cn_quote_date(df)
+    if quote_date:
+        df.attrs["quote_date"] = quote_date
     df.attrs["snapshot_source"] = source
     return df
 

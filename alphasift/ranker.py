@@ -3,9 +3,20 @@
 
 import json
 import logging
-import os
+import re
+from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
+from typing import Any
 
+from alphasift.jsonutil import finite_float, safe_int
+from alphasift.llm_client import (
+    DEFAULT_LLM_MAX_TOKENS,
+    LLMClientError,
+    build_attempts,
+    complete,
+    configuration_error,
+)
 from alphasift.models import Pick
 from alphasift.normalize import (
     bounded_float as _bounded_float,
@@ -20,9 +31,104 @@ def _normalize_code(value: object) -> str:
     # US tickers may pass through (see normalize_code docstring).
     return normalize_code(value, allow_ticker=True)
 
+
 logger = logging.getLogger(__name__)
 _DEFAULT_RANKING_PROMPT_MAX_CHARS = 24_000
 _PROMPT_TRIM_MARKER = "[prompt_trimmed]"
+_ADVERSE_FILING_MARKERS = (
+    "unresolved adverse filing",
+    "adverse filing",
+    "red_flag_capped",
+    "立案调查",
+    "监管调查",
+    "证监会调查",
+    "被调查",
+    "立案",
+    "股东减持",
+    "拟减持",
+    "大股东减持",
+    "业绩预亏",
+    "亏损",
+    "*st",
+    "冻结",
+    "留置",
+    "退市",
+    "终止上市",
+    "st风险",
+    "警示函",
+    "监管函",
+    "问询函",
+    "行政处罚",
+    "处罚",
+    "造假",
+    "违约",
+    "大幅下滑",
+    "under investigation",
+    "pending investigation",
+    "regulatory investigation",
+    "delisting",
+    "regulatory penalty",
+    "regulatory_penalty",
+)
+_NEGATED_RISK_RE = re.compile(
+    r"(?:无|未发生|不存在|不涉及|未受|未遭到|已解除|已撤销|撤销)"
+    r"(?:任何|重大|相关|新的)?"
+    r"(?:立案调查|监管调查|证监会调查|调查|行政处罚|处罚|退市风险警示|警示|违约|冻结|留置|减持)"
+    r"|\b(?:no|not|without|resolved|cleared|lifted)\s+"
+    r"(?:pending\s+|under\s+|any\s+)?"
+    r"(?:investigation|adverse filing|delisting|penalty)\b",
+    re.I,
+)
+_SEVERE_CONTEXT_FLAGS = frozenset({"监管", "退市风险", "财务风险", "业绩压力", "减持", "诉讼风险", "质押冻结"})
+_LLM_RED_FLAG_MAX_SCORE = 35.0
+
+
+def _strip_negated_risk_phrases(text: str) -> str:
+    return _NEGATED_RISK_RE.sub(" ", text)
+
+
+def _finite_or_default(value: object, default: float) -> float:
+    parsed = finite_float(value)
+    return parsed if parsed is not None else default
+
+
+def _opt_finite(value: object) -> float | None:
+    return finite_float(value)
+
+
+def _opt_int(value: object) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    num = finite_float(value)
+    return int(num) if num is not None else None
+
+
+def _fmt_score_fixed(value: object, digits: int, default: float = 0.0) -> str:
+    return f"{_finite_or_default(value, default):.{digits}f}"
+
+
+def _clean_flag_list(value: object) -> list[str]:
+    if value is None or isinstance(value, (bool, dict)):
+        return []
+    if isinstance(value, str):
+        text = safe_text(value)
+        return [text] if text else []
+    if isinstance(value, (list, tuple, set)):
+        return [text for item in value if (text := safe_text(item))]
+    return []
+
+
+def _scrub_factor_scores_for_prompt(scores: object) -> dict[str, float]:
+    if not isinstance(scores, dict):
+        return {}
+    cleaned: dict[str, float] = {}
+    for key, raw in scores.items():
+        val = finite_float(raw)
+        if val is not None:
+            cleaned[str(key)] = val
+    return cleaned
 
 
 @dataclass
@@ -33,6 +139,8 @@ class RankingParseResult:
     market_view: str = ""
     selection_logic: str = ""
     portfolio_risk: str = ""
+    matched_codes: set[str] | None = None
+    matched_count: int = 0
 
 
 @dataclass
@@ -66,10 +174,9 @@ def rank_candidates(
     json_mode: bool = True,
     silent: bool = True,
     channels: list[dict[str, object]] | None = None,
-    config_path: str = "",
     timeout_sec: float = 60.0,
     max_prompt_chars: int | None = _DEFAULT_RANKING_PROMPT_MAX_CHARS,
-    max_tokens: int | None = 2048,
+    max_tokens: int | None = DEFAULT_LLM_MAX_TOKENS,
 ) -> list[Pick]:
     """Use LLM to re-rank candidates and add ranking_reason / risk_summary.
 
@@ -90,11 +197,63 @@ def rank_candidates(
         json_mode=json_mode,
         silent=silent,
         channels=channels,
-        config_path=config_path,
         timeout_sec=timeout_sec,
         max_prompt_chars=max_prompt_chars,
         max_tokens=max_tokens,
     ).picks
+
+
+def _adverse_flags_by_code(
+    candidate_context_rows: list[dict[str, object]] | None,
+) -> dict[str, list[str]]:
+    adverse_context_by_code: dict[str, list[str]] = {}
+    context_rows = candidate_context_rows if isinstance(candidate_context_rows, (list, tuple)) else []
+    for row in context_rows:
+        if not isinstance(row, dict):
+            continue
+        norm_code = _normalize_code(row.get("code", ""))
+        if not norm_code:
+            continue
+        raw_flags = row.get("negative_event_flags")
+        if isinstance(raw_flags, (list, tuple, set)):
+            flags = _clean_flag_list(raw_flags)
+        elif isinstance(raw_flags, str) and raw_flags.strip():
+            flags = [t for x in raw_flags.replace("，", ",").split(",") if (t := safe_text(x))]
+        else:
+            flags = []
+        severe = [f for f in flags if f in _SEVERE_CONTEXT_FLAGS]
+        if severe:
+            adverse_context_by_code[norm_code] = severe
+
+    return adverse_context_by_code
+
+
+def _rank_weight(value: object) -> float:
+    return min(max(_finite_or_default(value, 0.40), 0.0), 1.0)
+
+
+def _cap_unscored(base: float, weight: float) -> float:
+    return min(base, base * (1.0 - weight) + _LLM_RED_FLAG_MAX_SCORE * weight)
+
+
+def rank_risk_only(
+    candidates: list[Pick], rows: list[dict[str, object]], rank_weight: float,
+) -> tuple[list[Pick], list[str], float]:
+    """Apply only the deterministic pre-model red flags to a copy of the L1 pool."""
+    by_code = _adverse_flags_by_code(rows)
+    weight = _rank_weight(rank_weight)
+    ranked = deepcopy(candidates)
+    flagged = []
+    for pick in ranked:
+        pick.final_score = pick.screen_score
+        flags = by_code.get(_normalize_code(pick.code), ())
+        if _unresolved_adverse_reasons(pick, context_flags=flags):
+            flagged.append(pick.code)
+            pick.final_score = _cap_unscored(pick.screen_score, weight)
+    ranked.sort(key=lambda pick: pick.final_score, reverse=True)
+    for i, pick in enumerate(ranked, start=1):
+        pick.rank = i
+    return ranked, flagged, weight
 
 
 def rank_candidates_with_metadata(
@@ -113,28 +272,40 @@ def rank_candidates_with_metadata(
     json_mode: bool = True,
     silent: bool = True,
     channels: list[dict[str, object]] | None = None,
-    config_path: str = "",
     timeout_sec: float = 60.0,
     max_prompt_chars: int | None = _DEFAULT_RANKING_PROMPT_MAX_CHARS,
     degradation: list[str] | None = None,
-    max_tokens: int | None = 2048,
+    max_tokens: int | None = DEFAULT_LLM_MAX_TOKENS,
+    candidate_context_rows: list[dict[str, object]] | None = None,
 ) -> LLMRankingResult:
     """Use LLM to re-rank candidates and return global research metadata."""
     if not candidates:
         return LLMRankingResult(picks=candidates)
 
-    prompt = _build_ranking_prompt(
-        candidates,
-        ranking_hints,
-        context,
-        max_chars=max_prompt_chars,
-        degradation=degradation,
+    adverse_context_by_code = _adverse_flags_by_code(candidate_context_rows)
+    eff_rank_weight = _rank_weight(rank_weight)
+    eff_min_coverage = min(max(_finite_or_default(min_coverage, 0.60), 0.0), 1.0)
+    eff_max_retries = max(0, safe_int(max_retries, default=1))
+    eff_temperature = min(max(_finite_or_default(temperature, 0.2), 0.0), 2.0)
+    raw_timeout = finite_float(timeout_sec)
+    eff_timeout_sec = raw_timeout if (raw_timeout is not None and raw_timeout > 0.0) else 60.0
+    eff_max_prompt_chars = (
+        max(0, safe_int(max_prompt_chars, default=_DEFAULT_RANKING_PROMPT_MAX_CHARS))
+        if max_prompt_chars is not None
+        else None
     )
 
     try:
+        prompt = _build_ranking_prompt(
+            candidates,
+            ranking_hints,
+            context,
+            max_chars=eff_max_prompt_chars,
+            degradation=degradation,
+        )
         last_errors: list[str] = []
         parsed: RankingParseResult | None = None
-        for attempt in range(max_retries + 1):
+        for attempt in range(eff_max_retries + 1):
             attempt_prompt = prompt
             if attempt:
                 attempt_prompt += (
@@ -147,32 +318,78 @@ def rank_candidates_with_metadata(
                 llm_model,
                 llm_base_url,
                 fallback_models=fallback_models or [],
-                temperature=temperature,
+                temperature=eff_temperature,
                 json_mode=json_mode,
                 silent=silent,
                 channels=channels or [],
-                config_path=config_path,
-                timeout_sec=timeout_sec,
+                timeout_sec=eff_timeout_sec,
                 max_tokens=max_tokens,
+                degradation=degradation,
             )
-            parsed = _parse_ranking_response_detail(response, candidates)
+            parsed = _parse_ranking_response_detail(
+                response,
+                [deepcopy(pick) for pick in candidates],
+            )
             last_errors = parsed.errors
-            if parsed.coverage >= min_coverage:
+            if parsed.coverage >= eff_min_coverage and parsed.matched_count > 0:
                 break
-        if parsed is None or parsed.coverage < min_coverage:
+        if parsed is None or parsed.coverage < eff_min_coverage or parsed.matched_count == 0:
             raise ValueError(
                 "LLM ranking response coverage below threshold: "
                 f"{0 if parsed is None else parsed.coverage:.2f}; "
                 f"errors={last_errors}"
             )
         ranked = parsed.picks
+        matched_codes = parsed.matched_codes
+        weight = eff_rank_weight
+        pre_risk_by_code = {
+            _normalize_code(p.code): prior_text
+            for p in candidates
+            if _normalize_code(p.code) and (prior_text := safe_text(p.risk_summary))
+        }
         for i, pick in enumerate(ranked):
-            pick.rank = i + 1
-            if pick.llm_score is None:
-                pick.llm_score = 100.0 - i * (100.0 / max(len(ranked), 1))
-            weight = min(max(rank_weight, 0.0), 1.0)
-            pick.final_score = pick.screen_score * (1 - weight) + (pick.llm_score or 0) * weight
-        ranked.sort(key=lambda item: item.final_score, reverse=True)
+            base_screen = _finite_or_default(pick.screen_score, _finite_or_default(pick.final_score, 0.0))
+            pick.screen_score = base_screen
+            norm_code = _normalize_code(pick.code)
+            was_matched = matched_codes is None or norm_code in matched_codes
+            prior_risk = pre_risk_by_code.get(norm_code, "")
+            pick.risk_summary = safe_text(pick.risk_summary)
+            if prior_risk and not pick.risk_summary:
+                pick.risk_summary = prior_risk
+            pick.risk_flags = _clean_flag_list(pick.risk_flags)
+            pick.llm_risks = _clean_flag_list(pick.llm_risks)
+            adverse_reasons = _unresolved_adverse_reasons(
+                pick,
+                context_flags=adverse_context_by_code.get(norm_code, ()),
+                extra_texts=(prior_risk,),
+            )
+            if not was_matched:
+                pick.llm_score = None
+                if "llm_omitted" not in pick.risk_flags:
+                    pick.risk_flags = [*pick.risk_flags, "llm_omitted"]
+                if adverse_reasons:
+                    pick.final_score = _cap_unscored(base_screen, weight)
+                    if "red_flag_capped" not in pick.risk_flags:
+                        pick.risk_flags = [*pick.risk_flags, "red_flag_capped"]
+                    note = f"触发红线上限({_LLM_RED_FLAG_MAX_SCORE:.0f}): {', '.join(adverse_reasons[:3])}"
+                    pick.risk_summary = f"{pick.risk_summary}; {note}" if pick.risk_summary else note
+                else:
+                    pick.final_score = base_screen
+                continue
+            llm_val = finite_float(pick.llm_score)
+            if llm_val is None:
+                llm_val = 100.0 - i * (100.0 / max(len(ranked), 1))
+            pick.llm_score = llm_val
+            if adverse_reasons and pick.llm_score > _LLM_RED_FLAG_MAX_SCORE:
+                pick.llm_score = _LLM_RED_FLAG_MAX_SCORE
+                if "red_flag_capped" not in pick.llm_risks:
+                    pick.llm_risks = [*pick.llm_risks, "red_flag_capped"]
+                if "red_flag_capped" not in pick.risk_flags:
+                    pick.risk_flags = [*pick.risk_flags, "red_flag_capped"]
+                note = f"触发红线上限({_LLM_RED_FLAG_MAX_SCORE:.0f}): {', '.join(adverse_reasons[:3])}"
+                pick.risk_summary = f"{pick.risk_summary}; {note}" if pick.risk_summary else note
+            pick.final_score = base_screen * (1 - weight) + pick.llm_score * weight
+        ranked.sort(key=lambda item: _finite_or_default(item.final_score, 0.0), reverse=True)
         for i, pick in enumerate(ranked, start=1):
             pick.rank = i
         return LLMRankingResult(
@@ -189,6 +406,54 @@ def rank_candidates_with_metadata(
         return LLMRankingResult(picks=candidates, errors=[str(e)])
 
 
+def _note_truncation(degradation: list[str] | None, exc: LLMClientError) -> None:
+    """Record a truncated ranking completion so the run report cannot hide it."""
+    note = f"LLM ranking: {exc}; raise LLM_MAX_TOKENS"
+    if exc.partial_content:
+        note += f"; partial answer discarded ({len(exc.partial_content)} chars)"
+    logger.warning(note)
+    if degradation is not None:
+        degradation.append(note)
+
+
+def _unresolved_adverse_reasons(
+    pick: Pick,
+    *,
+    context_flags: tuple[str, ...] | list[str] = (),
+    extra_texts: tuple[str, ...] | list[str] = (),
+) -> list[str]:
+    reasons: list[str] = []
+    for flag in context_flags:
+        cleaned_flag = safe_text(flag)
+        if cleaned_flag and cleaned_flag not in reasons:
+            reasons.append(cleaned_flag)
+    news_items = list(pick.dsa_news) if isinstance(pick.dsa_news, (list, tuple, set)) else []
+    if not news_items and isinstance(pick.dsa_context, dict):
+        news_payload = pick.dsa_context.get("news")
+        if isinstance(news_payload, dict) and isinstance(news_payload.get("results"), list):
+            news_items = [item for item in news_payload["results"] if isinstance(item, dict)]
+    news_titles = [
+        title_text
+        for item in news_items
+        if isinstance(item, dict) and (title_text := safe_text(item.get("title")))
+    ]
+    text_sources = [
+        *_clean_flag_list(pick.llm_risks),
+        *_clean_flag_list(pick.risk_flags),
+        *_clean_flag_list(pick.deep_analysis_risk_flags),
+        safe_text(pick.risk_summary),
+        safe_text(pick.dsa_analysis_summary),
+        *(safe_text(item) for item in extra_texts),
+        *news_titles,
+    ]
+    cleaned_sources = [_strip_negated_risk_phrases(text) for text in text_sources if text]
+    combined = " | ".join(cleaned_sources).lower()
+    for marker in _ADVERSE_FILING_MARKERS:
+        if marker in combined and marker not in reasons:
+            reasons.append(marker)
+    return reasons
+
+
 def _build_ranking_prompt(
     candidates: list[Pick],
     hints: str,
@@ -197,8 +462,8 @@ def _build_ranking_prompt(
     max_chars: int | None = _DEFAULT_RANKING_PROMPT_MAX_CHARS,
     degradation: list[str] | None = None,
 ) -> str:
-    hints_text = hints.strip() or "无额外排序提示。"
-    context_text = context.strip() or "无额外上下文。只能基于候选池结构化数据和策略偏好判断。"
+    hints_text = safe_text(hints) or "无额外排序提示。"
+    context_text = safe_text(context) or "无额外上下文。只能基于候选池结构化数据和策略偏好判断。"
     candidates_text = "\n".join(_format_candidate_for_prompt(p) for p in candidates)
     prompt = _render_ranking_prompt(hints_text, context_text, candidates_text)
     if max_chars is None or len(prompt) <= max_chars:
@@ -213,12 +478,11 @@ def _build_ranking_prompt(
 
 
 def _render_ranking_prompt(hints: str, context: str, candidates_text: str) -> str:
-    return f"""你是一个专业的股票研究员，任务是在“已经由代码硬筛过”的候选池内做相对排序。
-你不能推荐候选池外股票，不能修改硬筛条件，不能给目标价或承诺收益。你的价值在于：
-1. 结合策略偏好，对候选之间做跨股票比较；
-2. 识别结构化数据暴露不出的潜在催化、风格匹配和风险点；
-3. 对行业/概念热度和 DSA 补充的行情、基本面、新闻做语义归因，但不能把单日热度当作唯一买入理由；
-4. 给出简短、可审计、可复核的排序理由。
+    return f"""你是一个兼具深度基本面与风险排雷视角的股票研究员，任务是在“已经由代码硬筛过”的候选池内做相对排序。
+你不能推荐候选池外股票，不能修改硬筛条件，不能给目标价或承诺收益。请重点发挥代码公式无法替代的语义判断与排雷能力：
+1. **情报优先排雷（红旗一票降权）**：认真核查市场/情报上下文与 DSA 信息中的公告类别、新闻标题和负面关键词；若发现未消化重大利空（股东减持、立案调查、监管/问询函、业绩预亏或大幅下滑、商誉/债务/违约风险、退市警戒或纯粹高位蹭热点透支），必须将其 `llm_score` 严格压低到 `<= 35`，并在 `risk_flags` 与 `risk` 中写明依据；
+2. **禁止品牌/名气偏见**：严禁仅凭耳熟能详的大盘白马或银行股名气给高分；优先奖励业绩预增/扭亏、大额回购增持、重大合同中标且公告干净、资金与产业逻辑共振的标的；
+3. **跨候选可审计对比**：结合策略偏好、行业/概念持续性热度（不追单日过热炒作）对比相对强弱，所有结论必须锚定输入字段或上下文事实，不得编造未提供的数据。
 
 ## 排序依据
 {hints}
@@ -231,6 +495,8 @@ def _render_ranking_prompt(hints: str, context: str, candidates_text: str) -> st
 
 ## 输出要求
 只返回 JSON，不要 Markdown，不要解释 JSON 以外的文本。
+- 必须覆盖候选列表中全部股票代码（`code` 与输入精确一致），不得遗漏或中途截断。
+- 控制输出精简以防截断：`market_view` / `selection_logic` / `portfolio_risk` 与每只股票的 `theme` / `thesis` / `reason` / `risk` / `style_fit` 均用 1 句精炼短语（建议 ≤ 35 字）；列表字段 `catalysts` / `risk_flags` / `tags` / `watch_items` / `invalidators` 各保留 1~2 个短词（无则用 `[]`）。
 格式：
 {{
   "market_view": "一句话概括当前候选池和市场背景是否适合该策略",
@@ -244,8 +510,8 @@ def _render_ranking_prompt(hints: str, context: str, candidates_text: str) -> st
       "sector": "行业/主题短标签，优先参考候选的 industry/concepts，并尽量统一，如 券商、银行、医药、AI算力",
       "theme": "主要交易逻辑或主题",
       "thesis": "该候选入选的核心投资假设",
-      "reason": "一句话排序理由",
-      "risk": "一句话主要风险",
+      "reason": "一句话排序理由（需锚定具体情报/催化或因子对比）",
+      "risk": "一句话主要排雷风险（红旗项须直指具体隐患）",
       "catalysts": ["潜在催化1", "潜在催化2"],
       "risk_flags": ["风险标签1"],
       "tags": ["价值", "趋势", "防守", "事件", "流动性"],
@@ -322,39 +588,47 @@ def _build_bounded_ranking_prompt(
 
 
 def _format_candidate_for_prompt(p: Pick, *, detail: str = "full") -> str:
+    rank_val = _opt_int(p.rank)
+    screen_txt = _fmt_score_fixed(p.screen_score, 1)
+    final_txt = _fmt_score_fixed(p.final_score, 1, default=_finite_or_default(p.screen_score, 0.0))
     if detail == "identity":
         return (
-            f"- {p.code} {p.name}: rank={p.rank}, "
-            f"screen_score={p.screen_score:.1f}, final_score={p.final_score:.1f}"
+            f"- {p.code} {p.name}: rank={rank_val}, "
+            f"screen_score={screen_txt}, final_score={final_txt}"
         )
+    price_val = _opt_finite(p.price)
+    chg_val = _opt_finite(p.change_pct)
+    amt_txt = _fmt_score_fixed(p.amount, 0)
+    bheat_val = _opt_finite(p.board_heat_score)
+    sig_val = _opt_finite(p.signal_score)
     if detail == "compact":
         return (
-            f"- {p.code} {p.name}: rank={p.rank}, price={p.price}, "
-            f"change_pct={p.change_pct}%, amount={p.amount:.0f}, "
-            f"screen_score={p.screen_score:.1f}, industry={p.industry or 'unknown'}, "
-            f"concepts={p.concepts or 'unknown'}, board_heat_score={p.board_heat_score}, "
-            f"signal_score={p.signal_score}, dsa_context={_format_dsa_context_for_prompt(p)}"
+            f"- {p.code} {p.name}: rank={rank_val}, price={price_val}, "
+            f"change_pct={chg_val}%, amount={amt_txt}, "
+            f"screen_score={screen_txt}, industry={p.industry or 'unknown'}, "
+            f"concepts={p.concepts or 'unknown'}, board_heat_score={bheat_val}, "
+            f"signal_score={sig_val}, dsa_context={_format_dsa_context_for_prompt(p)}"
         )
     return (
-        f"- {p.code} {p.name}: price={p.price}, change_pct={p.change_pct}%, "
-        f"amount={p.amount:.0f}, turnover={p.turnover_rate}, volume_ratio={p.volume_ratio}, "
-        f"total_mv={p.total_mv}, PE={p.pe_ratio}, PB={p.pb_ratio}, "
+        f"- {p.code} {p.name}: price={price_val}, change_pct={chg_val}%, "
+        f"amount={amt_txt}, turnover={_opt_finite(p.turnover_rate)}, volume_ratio={_opt_finite(p.volume_ratio)}, "
+        f"total_mv={_opt_finite(p.total_mv)}, PE={_opt_finite(p.pe_ratio)}, PB={_opt_finite(p.pb_ratio)}, "
         f"industry={p.industry or 'unknown'}, concepts={p.concepts or 'unknown'}, "
-        f"industry_rank={p.industry_rank}, industry_change_pct={p.industry_change_pct}, "
-        f"board_heat_score={p.board_heat_score}, board_heat_summary={p.board_heat_summary or 'unknown'}, "
-        f"board_heat_latest_score={p.board_heat_latest_score}, "
-        f"board_heat_trend_score={p.board_heat_trend_score}, "
-        f"board_heat_persistence_score={p.board_heat_persistence_score}, "
-        f"board_heat_cooling_score={p.board_heat_cooling_score}, "
-        f"board_heat_observations={p.board_heat_observations}, "
+        f"industry_rank={_opt_int(p.industry_rank)}, industry_change_pct={_opt_finite(p.industry_change_pct)}, "
+        f"board_heat_score={bheat_val}, board_heat_summary={p.board_heat_summary or 'unknown'}, "
+        f"board_heat_latest_score={_opt_finite(p.board_heat_latest_score)}, "
+        f"board_heat_trend_score={_opt_finite(p.board_heat_trend_score)}, "
+        f"board_heat_persistence_score={_opt_finite(p.board_heat_persistence_score)}, "
+        f"board_heat_cooling_score={_opt_finite(p.board_heat_cooling_score)}, "
+        f"board_heat_observations={_opt_int(p.board_heat_observations)}, "
         f"board_heat_state={p.board_heat_state or 'unknown'}, "
-        f"change_60d={p.change_60d}, signal_score={p.signal_score}, "
+        f"change_60d={_opt_finite(p.change_60d)}, signal_score={sig_val}, "
         f"macd={p.macd_status}, rsi={p.rsi_status}, "
-        f"breakout_20d_pct={p.breakout_20d_pct}, range_20d_pct={p.range_20d_pct}, "
-        f"volume_ratio_20d={p.volume_ratio_20d}, body_pct={p.body_pct}, "
-        f"pullback_to_ma20_pct={p.pullback_to_ma20_pct}, "
-        f"consolidation_days_20d={p.consolidation_days_20d}, "
-        f"screen_score={p.screen_score:.1f}, factor_scores={p.factor_scores}, "
+        f"breakout_20d_pct={_opt_finite(p.breakout_20d_pct)}, range_20d_pct={_opt_finite(p.range_20d_pct)}, "
+        f"volume_ratio_20d={_opt_finite(p.volume_ratio_20d)}, body_pct={_opt_finite(p.body_pct)}, "
+        f"pullback_to_ma20_pct={_opt_finite(p.pullback_to_ma20_pct)}, "
+        f"consolidation_days_20d={_opt_int(p.consolidation_days_20d)}, "
+        f"screen_score={screen_txt}, factor_scores={_scrub_factor_scores_for_prompt(p.factor_scores)}, "
         f"dsa_context={_format_dsa_context_for_prompt(p)}"
     )
 
@@ -426,8 +700,9 @@ def _format_dsa_context_for_prompt(p: Pick) -> str:
     if quote:
         parts.append(
             "quote="
-            f"price:{quote.get('price')},change_pct:{quote.get('change_pct')},"
-            f"amount:{quote.get('amount')}"
+            f"price:{_opt_finite(quote.get('price'))},"
+            f"change_pct:{_opt_finite(quote.get('change_pct'))},"
+            f"amount:{_opt_finite(quote.get('amount'))}"
         )
 
     fundamentals = context.get("fundamentals") if isinstance(context.get("fundamentals"), dict) else {}
@@ -470,6 +745,83 @@ def _truncate_text(value: str, limit: int) -> str:
     return text[: max(limit - 1, 0)] + "…"
 
 
+def _call_llm_with_metadata(
+    prompt: str,
+    api_key: str,
+    model: str,
+    base_url: str,
+    *,
+    fallback_models: list[str] | None = None,
+    temperature: float = 0.2,
+    json_mode: bool = True,
+    silent: bool = True,
+    channels: list[dict[str, object]] | None = None,
+    timeout_sec: float = 60.0,
+    max_tokens: int | None = DEFAULT_LLM_MAX_TOKENS,
+    reasoning_effort: str | None = None,
+    validator: Callable[[str], Any] | None = None,
+    degradation: list[str] | None = None,
+) -> tuple[str, str]:
+    """Try configured OpenAI-compatible endpoints and return (content, used_model)."""
+    if error := configuration_error(channels or []):
+        raise LLMClientError(error)
+
+    attempts = build_attempts(
+        model,
+        api_key=api_key,
+        base_url=base_url,
+        channels=channels or [],
+        fallback_models=fallback_models or [],
+    )
+    if not attempts:
+        raise RuntimeError("No LLM model configured")
+
+    messages = [{"role": "user", "content": prompt}]
+    response_format = {"type": "json_object"} if json_mode else None
+    formats = (response_format, None) if json_mode else (None,)
+    last_error: LLMClientError | None = None
+    truncation_noted = False
+
+    for attempt in attempts:
+        for requested_format in formats:
+            try:
+                text = complete(
+                    attempt,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    response_format=requested_format,
+                    reasoning_effort=reasoning_effort,
+                    timeout=timeout_sec,
+                    silent=silent,
+                )
+            except LLMClientError as exc:
+                last_error = exc
+                if exc.truncated and not truncation_noted:
+                    # Recorded here rather than by the caller: a fallback model can
+                    # still rescue the run, and the truncation must survive that.
+                    _note_truncation(degradation, exc)
+                    truncation_noted = True
+                if exc.timed_out:
+                    # Do not blindly retry the SAME endpoint without response_format
+                    # after a timeout, but fall through to remaining fallback models/channels.
+                    break
+                if requested_format is not None and exc.json_mode_rejected:
+                    continue
+                break
+            if validator is not None:
+                try:
+                    validator(text)
+                except (ValueError, KeyError, TypeError) as exc:
+                    last_error = LLMClientError(f"Invalid LLM structured output: {exc}")
+                    break
+            return text, attempt.model
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("No LLM model configured")
+
+
 def _call_llm(
     prompt: str,
     api_key: str,
@@ -481,96 +833,26 @@ def _call_llm(
     json_mode: bool = True,
     silent: bool = True,
     channels: list[dict[str, object]] | None = None,
-    config_path: str = "",
     timeout_sec: float = 60.0,
-    max_tokens: int | None = 2048,
+    max_tokens: int | None = DEFAULT_LLM_MAX_TOKENS,
+    degradation: list[str] | None = None,
 ) -> str:
-    """Call LLM via litellm with fallback models and channel configs."""
-    import litellm
-
-    if silent:
-        _silence_litellm_logs(litellm)
-
-    messages = [{"role": "user", "content": prompt}]
-    model_chain = _dedupe([model, *(fallback_models or [])])
-    last_error: Exception | None = None
-
-    if config_path:
-        router_result = _call_litellm_router(
-            litellm,
-            config_path=config_path,
-            model_chain=model_chain,
-            messages=messages,
-            temperature=temperature,
-            json_mode=json_mode,
-            timeout_sec=timeout_sec,
-            max_tokens=max_tokens,
-        )
-        if router_result is not None:
-            return router_result
-
-    for candidate_model in model_chain:
-        for kwargs in _build_litellm_attempts(
-            candidate_model,
-            api_key=api_key,
-            base_url=base_url,
-            channels=channels or [],
-        ):
-            kwargs["messages"] = messages
-            kwargs["temperature"] = temperature
-            kwargs["timeout"] = timeout_sec
-            kwargs["num_retries"] = 0
-            if max_tokens is not None and int(max_tokens) > 0:
-                kwargs["max_tokens"] = int(max_tokens)
-            if json_mode:
-                kwargs["response_format"] = {"type": "json_object"}
-            try:
-                response = litellm.completion(**kwargs)
-                return response.choices[0].message.content or ""
-            except Exception as exc:
-                last_error = exc
-                if _is_timeout_error(exc):
-                    raise
-                if json_mode and "response_format" in kwargs and _is_json_mode_unsupported(exc):
-                    # Some providers do not support JSON mode. Retry the same
-                    # request without it before moving to fallback models. Do
-                    # not do this for timeout/connection failures: a local
-                    # OpenAI-compatible server may keep generating after the
-                    # client timeout, so a blind retry can duplicate expensive
-                    # work while the first request is still running.
-                    retry_kwargs = dict(kwargs)
-                    retry_kwargs.pop("response_format", None)
-                    try:
-                        response = litellm.completion(**retry_kwargs)
-                        return response.choices[0].message.content or ""
-                    except Exception as retry_exc:
-                        last_error = retry_exc
-                        continue
-                continue
-
-    if last_error is not None:
-        raise last_error
-    raise RuntimeError("No LLM model configured")
-
-
-def _is_json_mode_unsupported(exc: Exception) -> bool:
-    """Return True only for provider errors that clearly reject JSON mode."""
-    if _is_timeout_error(exc):
-        return False
-    text = str(exc).lower()
-    return (
-        "response_format" in text
-        or "json mode" in text
-        or "json_object" in text
-        or ("not support" in text and "json" in text)
-        or ("unsupported" in text and "json" in text)
+    """Try configured OpenAI-compatible endpoints for one LLM prompt."""
+    text, _ = _call_llm_with_metadata(
+        prompt,
+        api_key,
+        model,
+        base_url,
+        fallback_models=fallback_models,
+        temperature=temperature,
+        json_mode=json_mode,
+        silent=silent,
+        channels=channels,
+        timeout_sec=timeout_sec,
+        max_tokens=max_tokens,
+        degradation=degradation,
     )
-
-
-def _is_timeout_error(exc: Exception) -> bool:
-    text = str(exc).lower()
-    timeout_markers = ("timeout", "timed out", "readtimeout", "apitimeout")
-    return any(marker in text for marker in timeout_markers)
+    return text
 
 
 def _parse_ranking_response(response: str, candidates: list[Pick]) -> list[Pick]:
@@ -584,13 +866,13 @@ def _parse_ranking_response_detail(response: str, candidates: list[Pick]) -> Ran
     if not response or not response.strip():
         errors.append("empty_response")
         logger.warning("Empty LLM ranking response")
-        return RankingParseResult(candidates, 0.0, errors)
+        return RankingParseResult(candidates, 0.0, errors, matched_codes=set(), matched_count=0)
 
     parsed = _extract_ranking_json(response, errors)
     if parsed is None:
         errors.append("no_json_found")
         logger.warning("No JSON object or array found in LLM response")
-        return RankingParseResult(candidates, 0.0, errors)
+        return RankingParseResult(candidates, 0.0, errors, matched_codes=set(), matched_count=0)
     if isinstance(parsed, dict):
         items = parsed.get("ranked", [])
         market_view = _safe_str(parsed.get("market_view"), max_len=260)
@@ -604,7 +886,7 @@ def _parse_ranking_response_detail(response: str, candidates: list[Pick]) -> Ran
     if not isinstance(items, list):
         errors.append("ranked_not_list")
         logger.warning("LLM ranking JSON has no ranked list")
-        return RankingParseResult(candidates, 0.0, errors)
+        return RankingParseResult(candidates, 0.0, errors, matched_codes=set(), matched_count=0)
 
     code_to_pick = {_normalize_code(p.code): p for p in candidates if _normalize_code(p.code)}
 
@@ -649,7 +931,8 @@ def _parse_ranking_response_detail(response: str, candidates: list[Pick]) -> Ran
         elif code:
             errors.append(f"unknown_code:{code}")
 
-    # Append any candidates not mentioned by LLM
+    # Append any candidates not mentioned by LLM, preserving which codes were actually matched.
+    matched_codes = {_normalize_code(p.code) for p in ranked if _normalize_code(p.code)}
     ranked.extend(code_to_pick.values())
     coverage = matched / max(len(candidates), 1)
     return RankingParseResult(
@@ -659,6 +942,8 @@ def _parse_ranking_response_detail(response: str, candidates: list[Pick]) -> Ran
         market_view=market_view,
         selection_logic=selection_logic,
         portfolio_risk=portfolio_risk,
+        matched_codes=matched_codes,
+        matched_count=matched,
     )
 
 
@@ -797,131 +1082,6 @@ def _extract_partial_ranking_array(response: str, errors: list[str]):
         return None
     errors.append("json_repaired:partial_array")
     return {"ranked": items}
-
-
-def _call_litellm_router(
-    litellm,
-    *,
-    config_path: str,
-    model_chain: list[str],
-    messages: list[dict[str, str]],
-    temperature: float,
-    json_mode: bool,
-    timeout_sec: float,
-    max_tokens: int | None = 2048,
-) -> str | None:
-    try:
-        import yaml
-
-        with open(config_path, "r", encoding="utf-8") as handle:
-            data = yaml.safe_load(handle) or {}
-        model_list = data.get("model_list")
-        if not isinstance(model_list, list) or not model_list:
-            return None
-        router = litellm.Router(model_list=model_list)
-        for model in model_chain:
-            kwargs = {
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-                "timeout": timeout_sec,
-                "num_retries": 0,
-            }
-            if max_tokens is not None and int(max_tokens) > 0:
-                kwargs["max_tokens"] = int(max_tokens)
-            if json_mode:
-                kwargs["response_format"] = {"type": "json_object"}
-            try:
-                response = router.completion(**kwargs)
-                return response.choices[0].message.content or ""
-            except Exception as exc:
-                if "response_format" in kwargs and _is_json_mode_unsupported(exc):
-                    kwargs.pop("response_format", None)
-                    response = router.completion(**kwargs)
-                    return response.choices[0].message.content or ""
-                raise
-    except Exception as exc:
-        if _is_timeout_error(exc):
-            raise
-        logger.warning("LiteLLM router config failed, falling back to direct calls: %s", exc)
-    return None
-
-
-def _silence_litellm_logs(litellm) -> None:
-    os.environ.setdefault("LITELLM_LOG", "ERROR")
-    try:
-        litellm.set_verbose = False
-        litellm.suppress_debug_info = True
-    except Exception:
-        pass
-    for logger_name in ("LiteLLM", "litellm"):
-        logging.getLogger(logger_name).setLevel(logging.WARNING)
-
-
-def _build_litellm_attempts(
-    model: str,
-    *,
-    api_key: str,
-    base_url: str,
-    channels: list[dict[str, object]],
-) -> list[dict[str, object]]:
-    attempts = []
-    for channel in channels:
-        if not _channel_matches_model(channel, model):
-            continue
-        api_keys = channel.get("api_keys", [])
-        if not isinstance(api_keys, list) or not api_keys:
-            api_keys = [api_key] if api_key else [""]
-        for channel_key in api_keys:
-            attempts.append(_completion_kwargs(
-                model,
-                api_key=str(channel_key or ""),
-                base_url=str(channel.get("base_url", "") or base_url or ""),
-            ))
-
-    attempts.append(_completion_kwargs(model, api_key=api_key, base_url=base_url))
-    return _unique_attempts(attempts)
-
-
-def _completion_kwargs(model: str, *, api_key: str, base_url: str) -> dict[str, object]:
-    kwargs: dict[str, object] = {"model": model}
-    if api_key:
-        kwargs["api_key"] = api_key
-    if base_url:
-        kwargs["api_base"] = base_url
-    return kwargs
-
-
-def _channel_matches_model(channel: dict[str, object], model: str) -> bool:
-    models = channel.get("models", [])
-    if not isinstance(models, list) or not models:
-        return False
-    normalized = {_normalize_model_name(str(item), str(channel.get("protocol", "openai"))) for item in models}
-    return model in normalized or model.split("/", 1)[-1] in {item.split("/", 1)[-1] for item in normalized}
-
-
-def _normalize_model_name(model: str, protocol: str) -> str:
-    model = model.strip()
-    if "/" in model:
-        return model
-    if protocol == "ollama":
-        return f"ollama/{model}"
-    if protocol == "gemini":
-        return f"gemini/{model}"
-    if protocol == "deepseek":
-        return f"deepseek/{model}"
-    return f"openai/{model}"
-
-
-def _unique_attempts(items: list[dict[str, object]]) -> list[dict[str, object]]:
-    seen = set()
-    result = []
-    for item in items:
-        key = (item.get("model"), item.get("api_key"), item.get("api_base"))
-        if key not in seen:
-            seen.add(key)
-            result.append(item)
-    return result
 
 
 def _dedupe(items: list[str]) -> list[str]:

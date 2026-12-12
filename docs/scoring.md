@@ -42,6 +42,7 @@ screen_score = Σ(factor_score × normalized_factor_weight)
 
 因子评分有默认曲线，但不再要求所有策略共用同一套硬编码阈值。策略 YAML 可以通过 `scoring_profile` 覆盖关键参数，例如：
 
+- `factor_rank_blend`：`0.0–1.0`，默认 `0.0`；在合成 `screen_score` 时将 `momentum`、`reversal`、`activity`、`stability` 按比例混入截面百分位排名以对齐估值/流动性因子的截面离散度（样本数 $n \le 5$ 自动归零、$5 < n < 30$ 线性过渡；`Pick.factor_scores` 仍保留原始公式分供 L3 `scorecard` 与解释层使用）
 - `momentum_chase_start_pct`：动量分开始惩罚追高的涨幅
 - `activity_ideal_volume_ratio`：活跃度分偏好的量比中心
 - `activity_ideal_turnover_rate`：活跃度分偏好的换手中心
@@ -128,6 +129,12 @@ LLM 只在 Top K 候选上做相对排序，输入为：
 5. 候选级 CSV/JSON/JSONL 外部线索（如有），通过 `--candidate-context-file` 按 `code` 对齐，只注入当前候选池相关行
 6. 可选 Top K 抓取线索，通过 `--collect-candidate-context` 或 `LLM_CANDIDATE_CONTEXT_ENABLED=true` 抓取新闻、公告、资金流摘要，并带 `source_count`、`source_confidence`、`source_weight_score`、`context_summary`、公告类别、事件标签和负面风险标签
 
+公开跟踪工作流的 A 股默认排序池与候选线索采集上限均为 15 只。池子较小时只采集实际候选，单独调大排序池时仍最多采集前 15 只。采集成功的代码数会受数据源状态影响。本地 CLI 的默认配置不变。
+
+当候选线索超过 `LLM_CONTEXT_MAX_CHARS` 分配给该段的空间时，系统先保留完整的结构化负面风险标记，再按代码分配文字预算。同一代码的多条记录共享额度。短条目省下的空间分给其他候选。公告、新闻等长文本优先按标题或句子节选，`…` 表示有省略。缺失的证据应视为未知。若采集行带有来源状态，还会提示无结果、异常、冷却或启用备用来源。重排的硬性降分仍读取原始采集行中的风险标记。
+
+压缩时，`degradation` 会记录各段的汇总。例如 `collected codes=12/12 pool=15 flags=1/1 announcements=11/12` 表示候选池有 15 个代码，其中 12 个有采集记录，12 个都保留了至少一个字段。带结构化负面标记的 1 个代码保留了标记，带公告的 12 个代码中有 11 个保留了公告正文或节选。只有来源状态的行也计入 `codes`，单独的状态不计入 `announcements`。这些计数描述上下文组装结果。若后续最终提示仍超限，须同时检查 `LLM ranking prompt truncated` 中是否包含 `context`。
+
 LLM 输出：
 
 1. 全局 `market_view`：当前候选池和市场背景是否适合该策略
@@ -140,11 +147,11 @@ LLM 输出：
 8. `watch_items` 和 `invalidators`：后续跟踪项和会推翻候选逻辑的观察点
 
 LLM 只能在候选池内重排，不能推荐候选池外股票，也不能替代硬筛条件。
-LLM 输出会经过 JSON 解析、代码覆盖率校验、重复代码/未知代码检查；不满足阈值时会重试，仍失败则回退到 `screen_score`。调用层支持 LiteLLM JSON mode、fallback models、多渠道 key/base_url 解析和高级 Router YAML。
+LLM 输出会经过 JSON 解析、代码覆盖率校验、重复代码/未知代码检查；不满足阈值时会重试，仍失败则回退到 `screen_score`。调用层采用零依赖 `requests` OpenAI/Gemini HTTP 客户端，支持 JSON mode、fallback models、多渠道 key/base_url 解析与来源隔离。
 
 ## 后验评估与形态标签
 
-`alphasift evaluate` 和 `evaluate-batch` 会用保存时价格与最新快照价格计算 T+N 收益，可通过 `EVALUATION_COST_BPS` 扣除往返成本。对带日 K 形态字段的候选，还会输出：
+`alphasift evaluate-strategies --window 5,10,20` 按入场交易日收盘到其后第 N 个交易日收盘计算真正的 T+N 收益（与基准同口径、同一复权基础；盘中选出的股票也以当日收盘为入场价），同时给出基准指数同期收益、超额收益（`average_excess_return_pct`）、跑赢基准比例（`beat_benchmark_rate`）和未到期数量（`pending_count`）。`alphasift evaluate` 和 `evaluate-batch` 会用保存时价格与最新快照价格计算至今收益，可通过 `EVALUATION_COST_BPS` 扣除往返成本。对带日 K 形态字段的候选，还会输出：
 
 - `breakout_follow_through`：突破候选达到 `EVALUATION_FOLLOW_THROUGH_PCT`
 - `failed_breakout`：突破候选跌破 `EVALUATION_FAILED_BREAKOUT_PCT`
@@ -177,18 +184,17 @@ LLM 输出会经过 JSON 解析、代码覆盖率校验、重复代码/未知代
 
 ### LLM 配置
 
-为便于复用 `daily_stock_analysis` 的配置，AlphaSift 支持同一套 LiteLLM 环境变量：
+AlphaSift 支持多渠道与标准模型环境变量：
 
-- `LITELLM_MODEL`
-- `LITELLM_FALLBACK_MODELS`
+- `LLM_MODEL`（默认 `gemini/gemini-3.8-flash`）
+- `LLM_FALLBACK_MODELS`（默认 `gemini/gemini-4-hydrogen`）
 - `LLM_CHANNELS` + `LLM_{NAME}_PROTOCOL/BASE_URL/API_KEY/API_KEYS/MODELS/ENABLED`
-- `LITELLM_CONFIG`
 - `OPENAI_API_KEY` / `OPENAI_BASE_URL`
 - `GEMINI_API_KEY` / `GEMINI_API_KEYS`
 - `DEEPSEEK_API_KEY`
 - `OLLAMA_API_BASE`
 
-旧变量 `LLM_API_KEY`、`LLM_MODEL`、`LLM_BASE_URL` 仍兼容。
+显式变量 `LLM_API_KEY`、`LLM_BASE_URL` 优先级最高。
 
 ## 风险覆盖层
 
