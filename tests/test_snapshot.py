@@ -230,7 +230,7 @@ def test_configure_tushare_client_reads_http_url(monkeypatch):
     _configure_tushare_client(pro, token="token")
 
     assert pro._DataApi__token == "token"
-    assert pro._DataApi__http_url == "http://example.test"
+    assert pro._DataApi__http_url == "http://example.test/dataapi"
 
 
 def test_fetch_snapshot_with_fallback_attaches_source_errors(monkeypatch):
